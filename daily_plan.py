@@ -603,6 +603,81 @@ STARTER_TEMPLATE = {
     ],
 }
 
+# A ready-made progression plan: build strength and shoulder range, ease off through a demanding stretch (such as
+# treatment), then rebuild. Written with radiotherapy in mind but kept general. Spine-friendly and stops
+# short of end range, so it suits stiff, inflammatory or hypermobile backs. The "busy" version doubles as the tired-day
+# version. Sample wording only: the clinician rewrites it and sets the phase days to the patient's treatment dates.
+PROGRESSION_PACK_ID = "t-progression"
+PROGRESSION_BLOCKS = {
+    "rt-strength-a": {"type": "move", "intensity": "hard", "title": "Back-of-body strength A", "full": "20 min", "busy": "8 min",
+                      "marker": "Strength", "targets": ["muscle_mass", "fp_strength", "leg_score"], "goals": ["strength", "mobility"],
+                      "why": "Gentle holds wake up the muscles that support your back and hips, so you go into treatment stronger.",
+                      "steps": ["Warm up: 2 min marching on the spot with easy arm swings", "Glute bridge hold 5 x 10 s",
+                                "Bird dog, slow and controlled, 2 x 6 each side", "Side-lying leg lift 2 x 10 each side",
+                                "Lying on your front (pillow under your tummy) lift your chest slightly, hold 5 x 5 s",
+                                "Sit to stand from a chair 2 x 8", "Stop well short of your end range: firm, not stretched"],
+                      "busy_steps": ["Glute bridge hold 3 x 10 s", "Sit to stand 1 x 8"]},
+    "rt-strength-b": {"type": "move", "intensity": "hard", "title": "Back-of-body strength B", "full": "25 min", "busy": "10 min",
+                      "marker": "Strength", "targets": ["muscle_mass", "fp_strength", "leg_score", "limb_balance"], "goals": ["strength", "longevity"],
+                      "why": "Building on the holds with movement and light load, to keep your back strong through daily work.",
+                      "steps": ["Warm up: 2 min marching on the spot", "Glute bridge 3 x 10, pause at the top",
+                                "Hip hinge with a broom handle along your back 3 x 8", "Step-up onto the bottom stair 2 x 8 each leg",
+                                "Band row 3 x 10 (treated side: only as far as is comfortable)", "Single-leg bridge hold 3 x 10 s each side"],
+                      "busy_steps": ["Glute bridge 2 x 10", "Step-up 1 x 8 each leg"]},
+    "rt-mobility": {"type": "move", "intensity": "easy", "title": "Shoulder, spine and nerve ease", "full": "15 min", "busy": "6 min",
+                    "marker": "", "targets": [], "goals": ["mobility"],
+                    "why": "Gets your arm comfortable above your head for treatment, keeps your spine and ribs moving and calms the nerve down the leg.",
+                    "steps": ["Wall slides 2 x 10, arms up the wall as far as comfortable",
+                              "Lying on your back, arms resting overhead on a pillow: build to 5 min (treatment position practice)",
+                              "Doorway chest stretch, gentle, 3 x 30 s", "Side-lying book openings 8 each side",
+                              "Cat-camel on hands and knees 10 slow", "Hands on ribs, 5 deep breaths into your hands",
+                              "Seated nerve glide: straighten the leg as you look up, bend it as you look down, 2 x 10 (never push into tingling)"],
+                    "busy_steps": ["Arms overhead on a pillow 3 min", "Cat-camel 10", "5 deep rib breaths"]},
+    "rt-walk": {"type": "move", "intensity": "easy", "title": "Easy walk", "full": "20 to 30 min", "busy": "10 min", "marker": "Fitness",
+                "targets": ["vo2max_est", "pulse_avg"], "goals": ["fitness", "sleep"],
+                "why": "Walking is one of the best things you can do for treatment tiredness. Keep it at a pace you could chat at.",
+                "steps": ["Conversational pace throughout", "Outside if you can, daylight helps sleep"],
+                "busy_steps": ["10 min easy, around the block is enough"]},
+    "rt-protein": {"type": "eat", "title": "Protein at every meal", "full": "A palm-sized portion at breakfast, lunch and dinner to protect your muscle",
+                   "marker": "Muscle mass", "targets": ["muscle_mass", "asm_index"], "goals": ["strength", "longevity"]},
+    "rt-little-often": {"type": "eat", "title": "Little and often on tired days", "full": "Small meals and snacks keep your energy steadier than big meals",
+                        "goals": ["sleep"]},
+    "rt-water": {"type": "eat", "title": "Keep your fluids up", "full": "Around 2 litres spread through the day", "goals": ["sleep"]},
+    "rt-morning-move": {"type": "habit", "title": "Move before you get going",
+                        "full": "5 min first thing: cat-camel, seated twists, rib breathing. Stiffness eases faster if you move straight away",
+                        "goals": ["mobility"]},
+    "rt-breathing": {"type": "habit", "title": "Slow breathing twice a day", "full": "5 min: in for 4, out for 6. Once in the day, once before bed",
+                     "targets": ["pulse_avg"], "goals": ["sleep"]},
+    "rt-pace": {"type": "habit", "title": "Pace your day", "full": "Split big jobs into chunks and rest before you need to, not after",
+                "goals": ["sleep"]},
+    "rt-skin": {"type": "habit", "title": "Look after the treatment area",
+                "full": "Follow your radiotherapy team's skin advice. Nothing on the area they haven't okayed", "goals": []},
+}
+PROGRESSION_TEMPLATE = {
+    "name": "Progression plan", "length": 56, "retests": [21, 56],
+    "phases": [
+        {"name": "Get ready", "from": 1, "to": 21,
+         "note": "These weeks are about going into treatment as strong and comfortable as you can. Practise the arm-overhead position "
+                 "so it's easy on the day. If a day goes wrong, do the short version and move on.",
+         "week": {"Mon": "rt-strength-a", "Tue": "rt-walk", "Wed": "rt-mobility", "Thu": "rt-strength-a", "Fri": "rt-walk",
+                  "Sat": "rt-mobility", "Sun": ""},
+         "eat": ["rt-protein", "rt-water"], "habits": ["rt-morning-move", "rt-breathing", "rt-pace"]},
+        {"name": "Through treatment", "from": 22, "to": 35,
+         "note": "Keep moving, but gently. Tiredness often builds during treatment and for a couple of weeks after. On tired days do "
+                 "the short version: any movement counts. Keep the treatment area free of creams unless your team says otherwise.",
+         "week": {"Mon": "rt-strength-a", "Tue": "rt-walk", "Wed": "rt-mobility", "Thu": "rt-walk", "Fri": "rt-strength-a",
+                  "Sat": "rt-mobility", "Sun": ""},
+         "eat": ["rt-protein", "rt-little-often", "rt-water"], "habits": ["rt-morning-move", "rt-breathing", "rt-pace", "rt-skin"]},
+        {"name": "Rebuild", "from": 36, "to": 56,
+         "note": "Treatment is done. We build back up gradually: a little more each week, and the short version whenever you need it.",
+         "week": {"Mon": "rt-strength-b", "Tue": "rt-walk", "Wed": "rt-mobility", "Thu": "rt-strength-b", "Fri": "rt-walk",
+                  "Sat": "rt-mobility", "Sun": ""},
+         "eat": ["rt-protein", "rt-water"], "habits": ["rt-morning-move", "rt-breathing", "rt-skin"]},
+    ],
+}
+# Packs the clinician can add from the Library tab: {template id: (button label, blocks, template)}.
+PACKS = {PROGRESSION_PACK_ID: ("Progression plan (8 weeks)", PROGRESSION_BLOCKS, PROGRESSION_TEMPLATE)}
+
 
 # --- Storage (Firestore) -------------------------------------------------------------------------------------------------
 
@@ -645,14 +720,19 @@ def save_template(db, template_id: str, template: dict, block_ids, who: str):
     db.collection(TEMPLATES).document(template_id if valid_id(template_id) else new_id("t")).set(data)
 
 
-def add_starter_content(db, who: str):
-    """Writes the sample library and the 60-day plan, without touching anything already there."""
+def add_pack(db, blocks: dict, template_id: str, template: dict, who: str):
+    """Writes a set of blocks and their plan, without touching any block or plan already there."""
     have = load_library(db)
-    for bid, b in STARTER_BLOCKS.items():
+    for bid, b in blocks.items():
         if bid not in have:
             save_block(db, bid, b, who)
-    if STARTER_TEMPLATE_ID not in load_templates(db):
-        save_template(db, STARTER_TEMPLATE_ID, STARTER_TEMPLATE, set(have) | set(STARTER_BLOCKS), who)
+    if template_id not in load_templates(db):
+        save_template(db, template_id, template, set(have) | set(blocks), who)
+
+
+def add_starter_content(db, who: str):
+    """Writes the sample library and the 60-day plan, without touching anything already there."""
+    add_pack(db, STARTER_BLOCKS, STARTER_TEMPLATE_ID, STARTER_TEMPLATE, who)
 
 
 def load_logs(db, reports: str, key: str, today, days: int = 35) -> dict:
@@ -954,7 +1034,7 @@ def _template_editor(st, db, library: dict, templates: dict, who: str, fail):
                 fail("Couldn't save the plan. Please try again.", "Daily plan template save failed")
 
 
-def _library_editor(st, db, library: dict, who: str, fail, ai=None):
+def _library_editor(st, db, library: dict, who: str, fail, ai=None, templates=None):
     titles = measure_titles()
     if not library:
         st.info("Your library is empty. Add your first block below, or start from the sample library and rewrite it in your own words.")
@@ -969,6 +1049,17 @@ def _library_editor(st, db, library: dict, who: str, fail, ai=None):
             else:
                 st.rerun()
         st.caption("The sample wording is a starting point only. Edit each block before giving a plan to a patient.")
+    templates = templates if templates is not None else load_templates(db)
+    for pack_id, (pack_label, pack_blocks, pack_tpl) in PACKS.items():
+        if pack_id not in templates or any(b not in library for b in pack_blocks):
+            if st.button(f"Add the {pack_label} pack", key=f"dp_pack::{pack_id}",
+                         help="Adds its blocks and plan to your library. Anything you already have is left alone."):
+                try:
+                    add_pack(db, pack_blocks, pack_id, pack_tpl, who)
+                except Exception:
+                    fail("Couldn't add the pack. Please try again.", "Daily plan pack failed")
+                else:
+                    st.rerun()
     for kind, title in BLOCK_TYPES.items():
         items = sorted(((bid, b) for bid, b in library.items() if b.get("type") == kind), key=lambda x: x[1].get("title", ""))
         if items:
@@ -1226,6 +1317,6 @@ def render_clinician(db, reports: str, who: str, fail, pick_patient, today=None,
             _template_editor(st, db, library, templates, who, fail)
 
     with t_lib:
-        _library_editor(st, db, library, who, fail, ai=ai)
+        _library_editor(st, db, library, who, fail, ai=ai, templates=templates)
     if ai and ai_label:
         st.caption(f"AI help uses {ai_label}, the app's AI setting. Patients only ever see your library wording.")
