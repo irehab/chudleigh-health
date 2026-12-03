@@ -233,6 +233,26 @@ def test_parse_week_and_block_replies():
     assert b["intensity"] == "hard" and b["targets"] == ["grip"] and b["goals"] == ["strength"] and b["marker"] == "Grip strength"
 
 
+
+def test_packs_are_valid_plans():
+    titles = dp.measure_titles()
+    for pack_id, (_, blocks, tpl) in dp.PACKS.items():
+        assert dp.valid_id(pack_id)
+        for bid, b in blocks.items():
+            assert dp.valid_id(bid)
+            clean = dp.clean_block(b)
+            assert clean["title"] == b["title"]                                  # nothing cut short
+            assert all(k in titles for k in clean["targets"])                    # only real results, none of the caution ones
+            assert len(clean["steps"]) == len(b.get("steps") or [])
+        phases = dp.clean_phases(tpl["phases"], set(blocks), tpl["length"])
+        assert [p["week"] for p in phases] == [p["week"] for p in tpl["phases"]]  # every block the plan names exists
+        for p in phases:
+            assert not dp.hard_back_to_back(p["week"], blocks)
+            assert p["eat"] and len(p["eat"]) <= dp.EAT_MAX and len(p["habits"]) <= dp.HABIT_MAX + 1
+        days = [d for p in phases for d in range(p["from"], p["to"] + 1)]
+        assert days == list(range(1, tpl["length"] + 1))                         # phases cover every day once
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):
