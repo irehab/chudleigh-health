@@ -1,0 +1,182 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Drawing</title>
+<style>
+  :root { --teal: #3D7F88; --line: #E2E4E3; --text: #3F4140; }
+  html, body { margin: 0; padding: 0; background: transparent; font-family: Lato, -apple-system, BlinkMacSystemFont, "Segoe UI", Arial, sans-serif; color: var(--text); }
+  .bar { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin-bottom: 6px; }
+  button { font: inherit; font-size: 14px; border: 1px solid var(--line); background: #fff; color: var(--text); border-radius: 8px; padding: 6px 10px; cursor: pointer; }
+  button.on { border-color: var(--teal); box-shadow: 0 0 0 2px var(--teal) inset; }
+  button.primary { background: var(--teal); border-color: var(--teal); color: #fff; font-weight: 700; }
+  .swatch { width: 30px; height: 30px; padding: 0; border-radius: 50%; }
+  .sep { width: 1px; height: 26px; background: var(--line); margin: 0 2px; }
+  .wrap { position: relative; width: 100%; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; background: #fff; touch-action: none; }
+  canvas { position: absolute; left: 0; top: 0; width: 100%; height: 100%; }
+  #draw { touch-action: none; cursor: crosshair; }
+  .msg { font-size: 13px; color: #5E615F; margin-top: 6px; min-height: 18px; }
+</style>
+</head>
+<body>
+<div class="bar" id="bar">
+  <button data-bg="body" class="bgbtn">Body chart</button>
+  <button data-bg="blank" class="bgbtn">Blank</button>
+  <span class="sep"></span>
+  <button class="swatch pen" data-colour="#1f2937" title="Black" style="background:#1f2937"></button>
+  <button class="swatch pen" data-colour="#dc2626" title="Red: pain" style="background:#dc2626"></button>
+  <button class="swatch pen" data-colour="#2563eb" title="Blue: pins and needles / numbness" style="background:#2563eb"></button>
+  <button class="swatch pen" data-colour="#16a34a" title="Green" style="background:#16a34a"></button>
+  <button class="pen" data-colour="eraser" title="Eraser">Eraser</button>
+  <span class="sep"></span>
+  <button class="size" data-size="3">Fine</button>
+  <button class="size" data-size="7">Thick</button>
+  <span class="sep"></span>
+  <button id="undo">Undo</button>
+  <button id="clear">Clear</button>
+  <button id="save" class="primary">✓ Attach to note</button>
+</div>
+<div class="wrap" id="wrap">
+  <canvas id="bg"></canvas>
+  <canvas id="draw"></canvas>
+</div>
+<div class="msg" id="msg"></div>
+
+<script>
+(function () {
+  "use strict";
+  var W = 1000, H = 700;                       // drawing size in pixels, whatever the screen size
+  var wrap = document.getElementById("wrap");
+  var bg = document.getElementById("bg"), dr = document.getElementById("draw");
+  var bgx = bg.getContext("2d"), dx = dr.getContext("2d");
+  [bg, dr].forEach(function (c) { c.width = W; c.height = H; });
+  var colour = "#dc2626", size = 3, background = "body", drawing = false, last = null, undo = [], dirty = false, loadedKey = null;
+
+  function send(type, extra) {
+    var m = { isStreamlitMessage: true, type: type };
+    for (var k in extra) m[k] = extra[k];
+    window.parent.postMessage(m, "*");
+  }
+  function setHeight() { send("streamlit:setFrameHeight", { height: document.body.scrollHeight + 4 }); }
+  function resize() { wrap.style.height = Math.round(wrap.clientWidth * H / W) + "px"; setHeight(); }
+  function msg(t) { document.getElementById("msg").textContent = t || ""; }
+
+  // --- the body chart: a plain outline, front and back ---
+  function figure(cx, label, back) {
+    var g = bgx;
+    g.save();
+    g.strokeStyle = "#9aa3a2"; g.lineWidth = 2.2; g.lineJoin = "round"; g.lineCap = "round";
+    var top = 70;
+    g.beginPath(); g.ellipse(cx, top + 38, 30, 38, 0, 0, Math.PI * 2); g.stroke();            // head
+    g.beginPath();                                                                              // body outline
+    g.moveTo(cx - 14, top + 74); g.lineTo(cx - 16, top + 92);                                  // neck
+    g.quadraticCurveTo(cx - 70, top + 98, cx - 84, top + 120);                                 // shoulder
+    g.lineTo(cx - 104, top + 250); g.lineTo(cx - 116, top + 340);                              // upper/lower arm
+    g.quadraticCurveTo(cx - 124, top + 372, cx - 108, top + 378);                              // hand
+    g.lineTo(cx - 96, top + 340); g.lineTo(cx - 80, top + 252); g.lineTo(cx - 72, top + 170); // inner arm
+    g.lineTo(cx - 66, top + 260); g.quadraticCurveTo(cx - 76, top + 300, cx - 70, top + 330); // waist, hip
+    g.lineTo(cx - 60, top + 470); g.lineTo(cx - 54, top + 580);                                // thigh, shin
+    g.quadraticCurveTo(cx - 72, top + 600, cx - 50, top + 604); g.lineTo(cx - 28, top + 600);  // foot
+    g.lineTo(cx - 26, top + 470); g.lineTo(cx - 8, top + 350); g.lineTo(cx, top + 340);        // inner leg
+    g.lineTo(cx + 8, top + 350); g.lineTo(cx + 26, top + 470); g.lineTo(cx + 28, top + 600);
+    g.lineTo(cx + 50, top + 604); g.quadraticCurveTo(cx + 72, top + 600, cx + 54, top + 580);
+    g.lineTo(cx + 60, top + 470); g.lineTo(cx + 70, top + 330);
+    g.quadraticCurveTo(cx + 76, top + 300, cx + 66, top + 260); g.lineTo(cx + 72, top + 170);
+    g.lineTo(cx + 80, top + 252); g.lineTo(cx + 96, top + 340);
+    g.quadraticCurveTo(cx + 124, top + 372, cx + 108, top + 378) ; g.lineTo(cx + 116, top + 340);
+    g.lineTo(cx + 104, top + 250); g.lineTo(cx + 84, top + 120);
+    g.quadraticCurveTo(cx + 70, top + 98, cx + 16, top + 92); g.lineTo(cx + 14, top + 74);
+    g.stroke();
+    g.setLineDash([5, 6]); g.lineWidth = 1.4; g.strokeStyle = "#c3c9c8";
+    g.beginPath(); g.moveTo(cx, top + 96); g.lineTo(cx, top + 330); g.stroke();                // midline / spine
+    if (back) {
+      g.beginPath(); g.moveTo(cx - 48, top + 150); g.quadraticCurveTo(cx - 30, top + 190, cx - 16, top + 150); g.stroke();  // scapulae
+      g.beginPath(); g.moveTo(cx + 48, top + 150); g.quadraticCurveTo(cx + 30, top + 190, cx + 16, top + 150); g.stroke();
+    } else {
+      g.beginPath(); g.moveTo(cx - 60, top + 120); g.quadraticCurveTo(cx, top + 135, cx + 60, top + 120); g.stroke();       // clavicles
+    }
+    g.setLineDash([]);
+    g.fillStyle = "#5E615F"; g.font = "600 22px Lato, Arial, sans-serif"; g.textAlign = "center";
+    g.fillText(label, cx, 40);
+    g.font = "600 18px Lato, Arial, sans-serif"; g.fillStyle = "#8a9291";
+    g.fillText(back ? "L" : "R", cx - 150, top + 120); g.fillText(back ? "R" : "L", cx + 150, top + 120);
+    g.restore();
+  }
+  function paintBackground() {
+    bgx.fillStyle = "#fff"; bgx.fillRect(0, 0, W, H);
+    if (background === "body") { figure(270, "Front", false); figure(730, "Back", true); }
+    document.querySelectorAll(".bgbtn").forEach(function (b) { b.classList.toggle("on", b.dataset.bg === background); });
+  }
+
+  // --- drawing ---
+  function pos(e) {
+    var r = dr.getBoundingClientRect();
+    return { x: (e.clientX - r.left) * W / r.width, y: (e.clientY - r.top) * H / r.height, p: e.pressure || 0.5 };
+  }
+  function line(a, b) {
+    dx.save();
+    dx.globalCompositeOperation = colour === "eraser" ? "destination-out" : "source-over";
+    dx.strokeStyle = colour === "eraser" ? "rgba(0,0,0,1)" : colour;
+    var w = colour === "eraser" ? size * 5 : size * (0.6 + b.p * 0.8);
+    dx.lineWidth = w; dx.lineCap = "round"; dx.lineJoin = "round";
+    dx.beginPath(); dx.moveTo(a.x, a.y); dx.lineTo(b.x, b.y); dx.stroke();
+    dx.restore();
+  }
+  dr.addEventListener("pointerdown", function (e) {
+    e.preventDefault(); dr.setPointerCapture(e.pointerId);
+    undo.push(dx.getImageData(0, 0, W, H)); if (undo.length > 30) undo.shift();
+    drawing = true; last = pos(e); line(last, last); dirty = true; msg("Not attached yet: press ✓ Attach to note when you've finished.");
+  });
+  dr.addEventListener("pointermove", function (e) {
+    if (!drawing) return; e.preventDefault();
+    var evs = e.getCoalescedEvents ? e.getCoalescedEvents() : [e];
+    evs.forEach(function (ev) { var p = pos(ev); line(last, p); last = p; });
+  });
+  ["pointerup", "pointercancel", "pointerleave"].forEach(function (t) { dr.addEventListener(t, function () { drawing = false; }); });
+
+  document.querySelectorAll(".pen").forEach(function (b) {
+    b.addEventListener("click", function () { colour = b.dataset.colour; mark(); });
+  });
+  document.querySelectorAll(".size").forEach(function (b) {
+    b.addEventListener("click", function () { size = +b.dataset.size; mark(); });
+  });
+  document.querySelectorAll(".bgbtn").forEach(function (b) {
+    b.addEventListener("click", function () { background = b.dataset.bg; paintBackground(); dirty = true; });
+  });
+  function mark() {
+    document.querySelectorAll(".pen").forEach(function (b) { b.classList.toggle("on", b.dataset.colour === colour); });
+    document.querySelectorAll(".size").forEach(function (b) { b.classList.toggle("on", +b.dataset.size === size); });
+  }
+  document.getElementById("undo").addEventListener("click", function () { if (undo.length) { dx.putImageData(undo.pop(), 0, 0); dirty = true; } });
+  document.getElementById("clear").addEventListener("click", function () {
+    undo.push(dx.getImageData(0, 0, W, H)); dx.clearRect(0, 0, W, H); dirty = true;
+  });
+  document.getElementById("save").addEventListener("click", function () {
+    var out = document.createElement("canvas"); out.width = W; out.height = H;
+    var o = out.getContext("2d"); o.drawImage(bg, 0, 0); o.drawImage(dr, 0, 0);
+    send("streamlit:setComponentValue", { value: { png: out.toDataURL("image/png"), background: background, at: Date.now() }, dataType: "json" });
+    dirty = false; msg("✓ Attached. Now save or sign the note below.");
+  });
+
+  // --- a drawing already on a draft is loaded as the starting picture ---
+  function loadImage(src) {
+    var img = new Image();
+    img.onload = function () { background = "blank"; paintBackground(); dx.clearRect(0, 0, W, H); dx.drawImage(img, 0, 0, W, H); };
+    img.src = src;
+  }
+  window.addEventListener("message", function (e) {
+    var d = e.data || {};
+    if (d.type !== "streamlit:render") return;
+    var args = d.args || {};
+    if (args.initial && args.key !== loadedKey) { loadedKey = args.key; loadImage(args.initial); }
+    resize();
+  });
+  window.addEventListener("resize", resize);
+
+  paintBackground(); mark(); resize();
+  send("streamlit:componentReady", { apiVersion: 1 });
+})();
+</script>
+</body>
+</html>
