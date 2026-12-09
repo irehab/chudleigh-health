@@ -66,6 +66,7 @@ import reminders  # noqa: E402  (the reminder emails and texts; the daily job is
 import sms  # noqa: E402  (text messages to patients)
 import report_drafts  # noqa: E402  (shared report drafts: health checks on one device, force plates on another)
 import daily_plan  # noqa: E402  (the daily plan: a pre-written diary of each day's session, eating and habits)
+import clinical_notes  # noqa: E402  (clinical notes: the clinician's treatment records, on the same patient record)
 from helpers import (  # noqa: E402  (report files kept in private storage)
     MAX_SHARED_PDF_BYTES,
     MAX_SHARED_TOTAL_BYTES,
@@ -149,6 +150,10 @@ FILE_SHARING_ON = bool(REPORTS_BUCKET)
 UNSHARED_BY_DEFAULT = {"12-Lead ECG (Electrocardiogram)"}   # its report carries the machine's own automatic statements, so it is only shared if you tick it
 # Who may edit the dashboard wording in the app: Google accounts, separated by commas. Empty means nobody can (editing is off until you switch it on).
 WORDING_EDITORS = {e.strip().lower() for e in os.environ.get("WORDING_EDITORS", "").split(",") if e.strip()}
+# Who may see clinical notes: Google accounts, separated by commas (needs CLINICIAN_AUTH=iap). Empty means anyone signed in to the clinician dashboard.
+NOTES_USERS = {e.strip().lower() for e in os.environ.get("NOTES_USERS", "").split(",") if e.strip()}
+# The name clinical notes are signed with when the shared clinician password is used (with Google sign-in, each person's own account is used).
+NOTES_DEFAULT_AUTHOR = os.environ.get("NOTES_DEFAULT_AUTHOR", "").strip() or "John Evans, Osteopath (GOsC 6171)"
 AI_SERVICE_PHRASES = {
     "gemini": "Google's Gemini service",
     "gemini-vertex": "Google's Gemini service on Google Cloud",
@@ -1348,7 +1353,8 @@ def export_participant(key: str) -> str:
     ]
     plans = [_with_id(d) for d in db.collection(PLAN_REQUESTS).where(filter=FieldFilter("patient_key", "==", key)).stream()]
     force_plate = {d.id: d.to_dict() for d in profile_ref.collection(FORCE_PLATE).stream()}
-    out = {"profile": profile, "scans": scans, "force_plate_tests": force_plate, "payments": payments, "plan_requests": plans}
+    out = {"profile": profile, "scans": scans, "force_plate_tests": force_plate, "payments": payments, "plan_requests": plans,
+           **clinical_notes.export_data(db, REPORTS, key)}
     if any((sc or {}).get("shared_files") for sc in scans.values()):
         out["shared_report_files_note"] = ("The PDF reports shared with this participant are kept in private storage. They are listed under each scan's shared_files "
                                            "(label, size, who shared them). The files themselves can be supplied separately.")
@@ -1372,6 +1378,7 @@ def delete_participant(key: str) -> int:
         deleted += 1
     for d in profile_ref.collection(FORCE_PLATE).stream():
         d.reference.delete()
+    clinical_notes.delete_all(db, REPORTS, key)
     for d in db.collection(PLAN_REQUESTS).where(filter=FieldFilter("patient_key", "==", key)).stream():
         d.reference.delete()
     profile_ref.delete()
@@ -1428,7 +1435,7 @@ def last_contact_if_before(key: str, profile: dict, cutoff):
     def recent(values):
         return any(t and t >= cutoff for t in map(_as_utc, values))
 
-    seen = [profile.get("created_at"), profile.get("updated_at")]
+    seen = [profile.get("created_at"), profile.get("updated_at"), profile.get("last_consultation")]
     if recent(seen):
         return None
     for d in db.collection(REPORTS).document(key).collection("scans").select(["assessment_date", "approved_at"]).stream():
@@ -1456,6 +1463,8 @@ def apply_retention(now=None) -> dict:
                 break
             try:
                 last = last_contact_if_before(snap.id, snap.to_dict() or {}, cutoff)
+                if last and clinical_notes.protected_as_child(clinical_notes.load_details(db, REPORTS, snap.id).get("dob"), now.date()):
+                    last = None            # a child's records are kept until their 25th birthday (Osteopathic Practice Standard D5)
                 if last:
                     scans = delete_participant(snap.id)
                     audit("retention_deleted", snap.id, scans_deleted=scans, last_contact=last.date().isoformat())
@@ -1517,8 +1526,8 @@ def periodic_retention_check():
 def retention_summary() -> str:
     parts = []
     if RETENTION_YEARS:
-        parts.append(f"participant records are kept for {RETENTION_YEARS} years after their last contact with the clinic, and payment records "
-                     f"for {RETENTION_YEARS} years")
+        parts.append(f"participant records, including clinical notes, are kept for {RETENTION_YEARS} years after their last contact with the clinic "
+                     f"(and at least until a child's 25th birthday, when their date of birth is on file), and payment records for {RETENTION_YEARS} years")
     if LOG_RETENTION_DAYS:
         parts.append(f"sign-in and activity logs for {LOG_RETENTION_DAYS} days")
     if not parts:
@@ -2109,6 +2118,43 @@ def _daily_plan_pick_patient():
     except Exception:
         fail("Couldn't look up that name. Please try again.", "Daily plan patient lookup failed")
         return None, None
+
+
+def _notes_pick_patient():
+    """For clinical notes: type a patient's name, choose between people with the same name, or start a record for a new patient.
+    Returns (record_id, profile)."""
+    name = st.text_input("Patient full name", key="cn_name", max_chars=120)
+    key = patient_key(name)
+    if name and not key:
+        st.warning("This name can't be used as a record key (it must not contain '/' and must be under 200 characters).")
+    if not key:
+        return None, None
+    widget = f"cn_who::{key}"
+    try:
+        record_id, decided = choose_participant(key, widget, allow_new=True, label="Which patient is this?")
+        if not decided:
+            return None, None
+        if record_id:
+            snap = db.collection(REPORTS).document(record_id).get()
+            return record_id, (snap.to_dict() or {}) if snap.exists else {}
+    except Exception:
+        fail("Couldn't look up that name. Please try again.", "Clinical notes patient lookup failed")
+        return None, None
+    st.info("No record for this patient yet.")
+    services = st.multiselect("Seen for", SERVICES, default=["Osteopathy"], key=f"cn_new_services::{key}")
+    if not st.button("➕ Start a record for this patient", key=f"cn_create::{key}", type="primary"):
+        return None, None
+    try:
+        target_id = new_patient_id()
+        db.collection(REPORTS).document(target_id).set({"name": name.strip(), "name_lower": key, "services": services,
+                                                         "created_at": firestore.SERVER_TIMESTAMP, "updated_at": firestore.SERVER_TIMESTAMP})
+        audit("clinical_record_created", target_id)
+        clear_participant_caches()
+        remember_participant(widget, target_id)
+    except Exception:
+        fail("The record couldn't be created. Please try again.", "Clinical notes record creation failed")
+        return None, None
+    st.rerun()
 
 
 def render_portal_retest(client_data: dict):
@@ -3968,6 +4014,16 @@ if app_mode == "Clinician Dashboard" and clinician_gate():
 
     with st.expander("🧑‍⚕️ Patient portal for any patient: add or update contact details and exercises"):
         render_portal_record_editor()
+    with st.expander("🗒️ Clinical notes: case history, treatment notes, patient details"):
+        if db:
+            try:
+                _staff = st.session_state.get("clinician_email") or ""
+                clinical_notes.render_clinician(db, REPORTS, _staff or NOTES_DEFAULT_AUTHOR, fail, audit, _notes_pick_patient,
+                                                allowed=clinical_notes.can_see_notes(_staff, NOTES_USERS))
+            except Exception:  # a problem in the notes panel must never stop the rest of the dashboard loading
+                fail("The clinical notes couldn't load. The rest of the dashboard is unaffected.", "Clinical notes panel failed")
+        else:
+            st.info("Clinical notes need the database.")
     with st.expander("📈 Force plate tests (VALD export): add them to a patient's record"):
         render_force_plate_upload()
     with st.expander("📅 Daily plans: who needs you, give a patient a plan, plan builder and library"):
