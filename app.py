@@ -4056,14 +4056,27 @@ if app_mode == "Clinician Dashboard" and clinician_gate():
         if db:
             try:
                 _staff = st.session_state.get("clinician_email") or ""
-                try:
-                    _notes_ai = NOTES_AI and get_ai_client(current_provider()) is not None
-                except Exception:
-                    _notes_ai = False
+                _notes_ai, _notes_ai_off = False, ""
+                if not NOTES_AI:
+                    _notes_ai_off = "they're switched off on the server (NOTES_AI=off)."
+                else:
+                    try:
+                        ai_settings(current_provider())
+                        _notes_ai = get_ai_client(current_provider()) is not None
+                        if not _notes_ai:
+                            _notes_ai_off = ("no AI service is set up on the server: AI_PROVIDER is 'gemini' but GEMINI_API_KEY isn't set. "
+                                             "Set AI_PROVIDER to gemini-vertex (with GEMINI_VERTEX_LOCATION) to use Gemini on Google Cloud.")
+                    except AIConfigError as e:
+                        _notes_ai_off = str(e)
+                    except ImportError:
+                        _notes_ai_off = "the software for the chosen AI service isn't installed on the server."
+                    except Exception:
+                        log.exception("Clinical notes AI set-up failed")
+                        _notes_ai_off = "the AI service couldn't be set up. The server logs say why."
                 clinical_notes.render_clinician(db, REPORTS, _staff or NOTES_DEFAULT_AUTHOR, fail, audit, _notes_pick_patient,
                                                 allowed=clinical_notes.can_see_notes(_staff, NOTES_USERS),
                                                 ai=(lambda prompt, json_mode=False: generate(prompt, json_mode=json_mode)) if _notes_ai else None,
-                                                ai_label=AI_PROVIDERS.get(current_provider(), ""))
+                                                ai_label=AI_PROVIDERS.get(current_provider(), ""), ai_off_reason=_notes_ai_off)
             except Exception:  # a problem in the notes panel must never stop the rest of the dashboard loading
                 fail("The clinical notes couldn't load. The rest of the dashboard is unaffected.", "Clinical notes panel failed")
         else:
