@@ -2120,37 +2120,73 @@ def _daily_plan_pick_patient():
         return None, None
 
 
+def _notes_find(prefix: str) -> list:
+    """Patients whose name starts with what was typed (up to 20), as (record_id, profile). Exact old-style records are found too."""
+    found = {}
+    if prefix:
+        q = db.collection(REPORTS).where(filter=FieldFilter("name_lower", ">=", prefix)).where(filter=FieldFilter("name_lower", "<=", prefix + "\uf8ff"))
+        for d in q.limit(20).stream():
+            found[d.id] = d.to_dict() or {}
+        legacy = db.collection(REPORTS).document(prefix).get() if patient_key(prefix) else None
+        if legacy is not None and legacy.exists:
+            found.setdefault(legacy.id, legacy.to_dict() or {})
+    return sorted(found.items(), key=lambda kv: (kv[1].get("name") or kv[0]).lower())
+
+
+def _notes_recent() -> list:
+    """The 15 patients seen most recently (by their last clinical note), as (record_id, profile)."""
+    q = db.collection(REPORTS).order_by("last_consultation", direction=firestore.Query.DESCENDING).limit(15)
+    return [(d.id, d.to_dict() or {}) for d in q.stream() if (d.to_dict() or {}).get("last_consultation")]
+
+
+def _notes_label(record_id: str, profile: dict) -> str:
+    bits = [profile.get("name") or record_id]
+    if profile.get("last_consultation"):
+        bits.append(f"last seen {friendly_date(profile['last_consultation'])}")
+    if profile.get("email"):
+        bits.append(profile["email"])
+    return " · ".join(bits)
+
+
 def _notes_pick_patient():
-    """For clinical notes: type a patient's name, choose between people with the same name, or start a record for a new patient.
+    """For clinical notes: pick from recent patients, search by the start of a name, or start a record for a new patient.
     Returns (record_id, profile)."""
-    name = st.text_input("Patient full name", key="cn_name", max_chars=120)
-    key = patient_key(name)
-    if name and not key:
-        st.warning("This name can't be used as a record key (it must not contain '/' and must be under 200 characters).")
-    if not key:
-        return None, None
-    widget = f"cn_who::{key}"
+    typed = st.text_input("Find a patient", key="cn_name", max_chars=120, placeholder="Start typing their name, or pick from recent patients below")
+    prefix = " ".join(typed.lower().split())
     try:
-        record_id, decided = choose_participant(key, widget, allow_new=True, label="Which patient is this?")
-        if not decided:
-            return None, None
-        if record_id:
-            snap = db.collection(REPORTS).document(record_id).get()
-            return record_id, (snap.to_dict() or {}) if snap.exists else {}
+        matches = _notes_find(prefix) if prefix else _notes_recent()
     except Exception:
-        fail("Couldn't look up that name. Please try again.", "Clinical notes patient lookup failed")
+        fail("Couldn't look up patients. Please try again.", "Clinical notes patient lookup failed")
         return None, None
-    st.info("No record for this patient yet.")
+    NEW = "__new__"
+    options = [rid for rid, _ in matches] + ([NEW] if prefix else [])
+    profiles = dict(matches)
+    if not options:
+        st.caption("Start typing a name to find a patient or add a new one.")
+        return None, None
+    preset = st.session_state.pop("cn_preset", None)
+    choice = st.selectbox("Patient" if prefix else "Recent patients", options, index=options.index(preset) if preset in options else None,
+                          placeholder="Choose a patient", key=f"cn_pick::{prefix}",
+                          format_func=lambda o: f"➕ New patient: {typed.strip()}" if o == NEW else _notes_label(o, profiles.get(o, {})))
+    if choice is None:
+        return None, None
+    if choice != NEW:
+        return choice, profiles.get(choice, {})
+    name = typed.strip()
+    key = patient_key(name)
+    if not key or len(name.split()) < 2:
+        st.warning("Type the patient's full name (first name and surname) to start a record.")
+        return None, None
     services = st.multiselect("Seen for", SERVICES, default=["Osteopathy"], key=f"cn_new_services::{key}")
     if not st.button("➕ Start a record for this patient", key=f"cn_create::{key}", type="primary"):
         return None, None
     try:
         target_id = new_patient_id()
-        db.collection(REPORTS).document(target_id).set({"name": name.strip(), "name_lower": key, "services": services,
+        db.collection(REPORTS).document(target_id).set({"name": name, "name_lower": key, "services": services,
                                                          "created_at": firestore.SERVER_TIMESTAMP, "updated_at": firestore.SERVER_TIMESTAMP})
         audit("clinical_record_created", target_id)
         clear_participant_caches()
-        remember_participant(widget, target_id)
+        st.session_state["cn_preset"] = target_id
     except Exception:
         fail("The record couldn't be created. Please try again.", "Clinical notes record creation failed")
         return None, None

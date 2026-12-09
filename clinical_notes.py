@@ -494,6 +494,14 @@ def _render_new_note(db, reports, key, notes, who, fail, audit, today):
     template = st.radio("Type of note", list(TEMPLATES), format_func=lambda k: TEMPLATES[k]["name"], horizontal=True,
                         index=0 if not notes else 1, key=f"cn_type::{key}")
     note_id = st.session_state.setdefault(f"cn_new_id::{key}", new_note_id())   # one id per new note, so a double click can't make two
+    signed = [n for n in sort_notes(notes) if n.get("status") == "signed"]
+    if signed:
+        last = signed[0]
+        t = TEMPLATES.get(last.get("template"), TEMPLATES["general"])
+        with st.expander(f"Last visit: {friendly_date(last.get('consultation_date'))} · {t['name']}", expanded=True):
+            _show_fields(last, t)
+            for a in last.get("addenda") or []:
+                st.caption(f"Addendum {a.get('at', '')[:10]}: {a.get('text', '')}")
     with st.form(f"cn_new::{key}::{template}"):
         d, fields, consent, save, sign = _note_form(f"cn_n::{note_id}::{template}", template, {}, today)
     if save or sign:
