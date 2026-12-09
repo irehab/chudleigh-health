@@ -119,6 +119,23 @@ def test_export_shows_drawing():
     assert "data:image/png;base64," + PNG in html
 
 
+def test_uk_time_follows_british_summer_time():
+    ts = lambda *a: datetime.datetime(*a, tzinfo=datetime.timezone.utc).timestamp()
+    assert cn.uk_time(ts(2026, 12, 9, 16, 14)) == "16:14"        # winter: UK time is UTC
+    assert cn.uk_time(ts(2026, 7, 1, 9, 30)) == "10:30"          # summer: an hour ahead
+    assert cn.uk_time(ts(2026, 3, 29, 0, 59)) == "00:59"         # clocks go forward at 01:00 UTC on the last Sunday of March
+    assert cn.uk_time(ts(2026, 3, 29, 1, 0)) == "02:00"
+    assert cn.uk_time(ts(2026, 10, 25, 0, 59)) == "01:59"        # and back at 01:00 UTC on the last Sunday of October
+    assert cn.uk_time(ts(2026, 10, 25, 1, 0)) == "01:00"
+
+
+def test_note_state_spots_changes():
+    a = cn.note_state("follow_up", D(2026, 12, 9), {"s": "x"}, True, "")
+    assert a == cn.note_state("follow_up", "2026-12-09", {"s": "x"}, 1, None)
+    assert a != cn.note_state("follow_up", D(2026, 12, 9), {"s": "x", "o": "y"}, True, "")
+    assert a != cn.note_state("follow_up", D(2026, 12, 8), {"s": "x"}, True, "")
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for t in tests:

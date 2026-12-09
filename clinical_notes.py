@@ -4,6 +4,8 @@ What it does
   - One record per patient. Notes sit under the patient's existing record (longevity_reports/{key}), so their name, email,
     mobile and services are the ones the rest of the app already uses for invitations, reminders and plans.
   - Templates: an initial consultation (case history), a follow-up (SOAP) and a general note (phone call, letter, admin).
+  - Autosave: a note saves itself as a draft each time a box changes (when you move to the next box) and when a drawing is
+    attached, so closing the page loses at most the box being typed. 'Save draft' saves straight away.
   - Draft, then sign. A draft can be edited or deleted. A signed note is locked: it can't be edited or deleted, only added to
     with a dated addendum carrying the author's name. A fingerprint (SHA-256) of the note is stored when it is signed, and the
     screen shows whether the note still matches it.
@@ -37,6 +39,7 @@ import json
 import os
 import re
 import secrets
+import time
 
 from helpers import clean_email, clean_note, clean_uk_mobile, esc, friendly_date
 
@@ -421,7 +424,11 @@ def _render_notes(db, reports, key, notes, who, fail, audit):
     drafts = [n for n in notes if n.get("status") != "signed"]
     if drafts:
         st.warning(f"{len(drafts)} note(s) not signed yet. Sign each note once it's complete.")
+    writing = st.session_state.get(f"cn_new_id::{key}")
     for n in sort_notes(notes):
+        if n.get("id") == writing and n.get("status") != "signed":
+            st.caption(f"✏️ {friendly_date(n.get('consultation_date'))}: the note you're writing is open in 'New note'.")
+            continue
         t = TEMPLATES.get(n.get("template"), TEMPLATES["general"])
         signed = n.get("status") == "signed"
         title = f"{friendly_date(n.get('consultation_date'))} · {t['name']} · " + ("🔒 signed" if signed else "✏️ draft")
@@ -429,7 +436,7 @@ def _render_notes(db, reports, key, notes, who, fail, audit):
             if signed:
                 _render_signed(db, reports, key, n, t, who, fail, audit)
             else:
-                _render_draft(db, reports, key, n, t, notes, who, fail, audit)
+                _render_draft(db, reports, key, n, notes, who, fail, audit)
 
 
 def _show_fields(n, t):
@@ -474,119 +481,190 @@ def _render_signed(db, reports, key, n, t, who, fail, audit):
             st.rerun()
 
 
-def _note_form(prefix: str, template: str, n: dict, today):
-    """The boxes of a note. Returns (consultation_date, fields, consent, save_pressed, sign_pressed)."""
+def uk_time(ts: float) -> str:
+    """A time as HH:MM in UK time (British Summer Time from the last Sunday of March to the last Sunday of October, 01:00 UTC)."""
+    t = datetime.datetime.fromtimestamp(ts, datetime.timezone.utc)
+
+    def last_sunday(month):
+        d = datetime.datetime(t.year, month, 31, 1, tzinfo=datetime.timezone.utc)
+        return d - datetime.timedelta(days=(d.weekday() + 1) % 7)
+    if last_sunday(3) <= t < last_sunday(10):
+        t += datetime.timedelta(hours=1)
+    return t.strftime("%H:%M")
+
+
+def note_state(template: str, consultation_date, fields: dict, consent: bool, drawing: str) -> dict:
+    """What a note holds, to tell whether it has changed since it was last saved."""
+    d = as_date(consultation_date)
+    return {"template": template, "consultation_date": d.isoformat() if d else "", "fields": dict(fields or {}),
+            "consent": bool(consent), "drawing": drawing or ""}
+
+
+def _write_note(db, reports, key, note_id, state: dict, who: str, sign: bool) -> bool:
+    """Save a note as a draft, or sign it. Never touches a note that is already signed. Returns True if the note is new."""
+    from google.cloud import firestore
+    ref = db.collection(reports).document(key).collection(NOTES).document(note_id)
+    now = _now_iso()
+
+    @firestore.transactional
+    def _go(transaction):
+        snap = ref.get(transaction=transaction)
+        current = (snap.to_dict() or {}) if snap.exists else {}
+        if current.get("status") == "signed":
+            raise PermissionError("already signed")
+        doc = {**state, "author": current.get("author") or who, "status": "draft",
+               "updated_at": firestore.SERVER_TIMESTAMP, "updated_by": who}
+        if not snap.exists:
+            doc.update({"created_at": firestore.SERVER_TIMESTAMP, "created_iso": now, "addenda": []})
+        if sign:
+            doc.update({"status": "signed", "signed_by": who, "signed_iso": now, "signed_at": firestore.SERVER_TIMESTAMP})
+            doc["content_hash"] = fingerprint(doc)
+        transaction.set(ref, doc, merge=True)
+        return not snap.exists
+    return _go(db.transaction())
+
+
+def _forget(note_id: str):
+    st = _st()
+    for k in (f"cn_saved::{note_id}", f"cn_saved_at::{note_id}", f"cn_draw::{note_id}"):
+        st.session_state.pop(k, None)
+
+
+def _editor(db, reports, key, note_id, existing: dict, template: str, notes, who, fail, audit, today, is_new: bool):
+    """A note being written. It saves itself as a draft whenever a box changes (when you move to the next box), and when the
+    drawing is attached. 'Save draft' saves straight away; 'Sign and lock' signs it."""
     st = _st()
     t = TEMPLATES[template]
-    d = st.date_input("Consultation date", value=as_date(n.get("consultation_date")) or today, max_value=today, format="DD/MM/YYYY", key=f"{prefix}::date")
+    prefix = f"cn_ed::{note_id}"
+    _drawing_section(prefix, note_id, existing.get("drawing") or "")
+    d = st.date_input("Consultation date", value=as_date(existing.get("consultation_date")) or today, max_value=today,
+                      format="DD/MM/YYYY", key=f"{prefix}::date")
     raw = {}
     for k, label, h, ph in t["fields"]:
-        raw[k] = st.text_area(label, value=(n.get("fields") or {}).get(k, ""), height=h, max_chars=FIELD_MAX, placeholder=ph, key=f"{prefix}::{k}")
-    consent = st.checkbox(CONSENT_LABEL, value=bool(n.get("consent")), key=f"{prefix}::consent") if t.get("consent") else False
+        raw[k] = st.text_area(label, value=(existing.get("fields") or {}).get(k, ""), height=h, max_chars=FIELD_MAX, placeholder=ph,
+                              key=f"{prefix}::{k}")
+    consent = st.checkbox(CONSENT_LABEL, value=bool(existing.get("consent")), key=f"{prefix}::consent") if t.get("consent") else False
     c1, c2 = st.columns(2)
-    save = c1.form_submit_button("💾 Save draft", use_container_width=True)
-    sign = c2.form_submit_button("🔒 Sign and lock", type="primary", use_container_width=True,
-                                 help="Once signed, the note can't be changed or deleted. You can add a dated addendum.")
-    return d, clean_fields(template, raw), consent, save, sign
+    save_now = c1.button("💾 Save draft", key=f"{prefix}::save", use_container_width=True)
+    sign = c2.button("🔒 Sign and lock", key=f"{prefix}::sign", type="primary", use_container_width=True,
+                     help="Once signed, the note can't be changed or deleted. You can add a dated addendum.")
 
+    state = note_state(template, d, clean_fields(template, raw), consent, _held_drawing(note_id, existing.get("drawing") or ""))
+    saved_key, at_key = f"cn_saved::{note_id}", f"cn_saved_at::{note_id}"
+    last = st.session_state.get(saved_key)
+    if last is None and existing:
+        last = note_state(existing.get("template"), existing.get("consultation_date"), existing.get("fields"), existing.get("consent"),
+                          existing.get("drawing"))
+    has_content = bool(state["fields"] or state["drawing"])
 
-def _save(db, reports, key, note_id, template, d, fields, consent, sign, existing, notes, who, fail, audit, today):
-    st = _st()
-    drawing = _held_drawing(note_id, existing.get("drawing") or "")
-    problems = note_problems(template, d, fields if fields or not drawing else {"drawing": True}, today)
-    if problems:
-        for p in problems:
-            st.warning(p)
-        return
-    if sign and TEMPLATES[template].get("consent") and not consent:
-        st.warning(f"Tick '{CONSENT_LABEL}' before signing, or record in the note why it wasn't obtained and save it as a general note.")
-        return
-    from google.cloud import firestore
-    now = _now_iso()
-    doc = {"template": template, "consultation_date": d.isoformat(), "fields": fields, "consent": bool(consent),
-           "author": existing.get("author") or who, "status": "draft", "updated_at": firestore.SERVER_TIMESTAMP, "updated_by": who,
-           "drawing": drawing}
-    if not existing:
-        doc.update({"created_at": firestore.SERVER_TIMESTAMP, "created_iso": now, "addenda": []})
     if sign:
-        doc.update({"status": "signed", "signed_by": who, "signed_iso": now, "signed_at": firestore.SERVER_TIMESTAMP})
-        doc["content_hash"] = fingerprint(doc)
-    try:
-        ref = db.collection(reports).document(key).collection(NOTES).document(note_id)
-        if existing:
-            @firestore.transactional
-            def _update(transaction):
-                snap = ref.get(transaction=transaction)
-                if not snap.exists or (snap.to_dict() or {}).get("status") == "signed":
-                    raise PermissionError("already signed")
-                transaction.set(ref, doc, merge=True)
-            _update(db.transaction())
+        problems = note_problems(template, d, state["fields"] or ({"drawing": True} if state["drawing"] else {}), today)
+        if t.get("consent") and not consent:
+            problems.append(f"Tick '{CONSENT_LABEL}' before signing, or record in the note why it wasn't obtained and save it as a general note.")
+        if problems:
+            for p in problems:
+                st.warning(p)
         else:
-            ref.set(doc)
-        others = [x for x in notes if x.get("id") != note_id] + [{**existing, **doc}]
-        _touch_profile(db, reports, key, others)
-        audit("clinical_note_signed" if sign else "clinical_note_saved", key, note=note_id, template=template)
-        st.session_state.pop(f"cn_new_id::{key}", None)
-        st.session_state.pop(f"cn_draw::{note_id}", None)
-    except PermissionError:
-        st.warning("This note has already been signed, so it can't be changed. Reload to see it.")
-        return
-    except Exception:
-        fail("The note couldn't be saved. Please try again.", "Clinical note save failed")
-        return
-    st.rerun()
-
-
-def _render_draft(db, reports, key, n, t, notes, who, fail, audit):
-    st = _st()
-    template = n.get("template") if n.get("template") in TEMPLATES else "general"
-    today = datetime.date.today()
-    _drawing_section(f"cn_e::{n['id']}", n["id"], n.get("drawing") or "")
-    with st.form(f"cn_edit::{key}::{n['id']}"):
-        d, fields, consent, save, sign = _note_form(f"cn_e::{n['id']}", template, n, today)
-    if save or sign:
-        _save(db, reports, key, n["id"], template, d, fields, consent, sign, n, notes, who, fail, audit, today)
-    if st.button("🗑️ Delete this draft", key=f"cn_del::{n['id']}"):
-        st.session_state[f"cn_del_ask::{n['id']}"] = True
-    if st.session_state.get(f"cn_del_ask::{n['id']}"):
-        st.warning("Delete this draft for good?")
-        c1, c2 = st.columns(2)
-        if c1.button("Yes, delete it", key=f"cn_del_yes::{n['id']}"):
             try:
-                ref = db.collection(reports).document(key).collection(NOTES).document(n["id"])
-                snap = ref.get()
-                if snap.exists and (snap.to_dict() or {}).get("status") != "signed":
-                    ref.delete()
-                    _touch_profile(db, reports, key, [x for x in notes if x.get("id") != n["id"]])
-                    audit("clinical_note_draft_deleted", key, note=n["id"])
-            except Exception:
-                fail("The draft couldn't be deleted. Please try again.", "Clinical note draft delete failed")
+                _write_note(db, reports, key, note_id, state, who, sign=True)
+                _touch_profile(db, reports, key, [x for x in notes if x.get("id") != note_id] + [{**state, "status": "signed"}])
+                audit("clinical_note_signed", key, note=note_id, template=template)
+            except PermissionError:
+                st.warning("This note has already been signed, so it can't be changed. Reload to see it.")
                 return
-            st.session_state.pop(f"cn_del_ask::{n['id']}", None)
+            except Exception:
+                fail("The note couldn't be signed. Your writing is still on screen: please try again.", "Clinical note sign failed")
+                return
+            _forget(note_id)
+            if is_new:
+                st.session_state.pop(f"cn_new_id::{key}", None)
             st.rerun()
-        if c2.button("Keep it", key=f"cn_del_no::{n['id']}"):
-            st.session_state.pop(f"cn_del_ask::{n['id']}", None)
-            st.rerun()
+    elif has_content and (save_now or state != last):
+        try:
+            created = _write_note(db, reports, key, note_id, state, who, sign=False)
+            if created or not last or last.get("consultation_date") != state["consultation_date"]:
+                _touch_profile(db, reports, key, [x for x in notes if x.get("id") != note_id] + [{**state, "status": "draft"}])
+            if created or save_now:
+                audit("clinical_note_saved", key, note=note_id, template=template)
+            st.session_state[saved_key] = state
+            st.session_state[at_key] = time.time()
+        except PermissionError:
+            st.warning("This note has already been signed, so it can't be changed. Reload to see it.")
+            return
+        except Exception:
+            fail("The draft couldn't be saved just now. Your writing is still on screen: press Save draft to try again.", "Clinical note autosave failed")
+    elif save_now:
+        st.info("Nothing to save yet.")
+
+    if st.session_state.get(at_key):
+        st.caption(f"✓ Draft saved at {uk_time(st.session_state[at_key])}. It saves itself each time you move to the next box.")
+    elif existing:
+        st.caption("Draft saved. Changes save themselves each time you move to the next box.")
+    else:
+        st.caption("Your note saves itself as a draft each time you move to the next box.")
+
+    if existing or st.session_state.get(at_key):
+        _discard(db, reports, key, note_id, notes, fail, audit, is_new)
+
+
+def _discard(db, reports, key, note_id, notes, fail, audit, is_new):
+    st = _st()
+    ask = f"cn_del_ask::{note_id}"
+    if st.button("🗑️ Delete this draft", key=f"cn_del::{note_id}"):
+        st.session_state[ask] = True
+    if not st.session_state.get(ask):
+        return
+    st.warning("Delete this draft for good?")
+    c1, c2 = st.columns(2)
+    if c1.button("Yes, delete it", key=f"cn_del_yes::{note_id}"):
+        try:
+            ref = db.collection(reports).document(key).collection(NOTES).document(note_id)
+            snap = ref.get()
+            if snap.exists and (snap.to_dict() or {}).get("status") != "signed":
+                ref.delete()
+                _touch_profile(db, reports, key, [x for x in notes if x.get("id") != note_id])
+                audit("clinical_note_draft_deleted", key, note=note_id)
+        except Exception:
+            fail("The draft couldn't be deleted. Please try again.", "Clinical note draft delete failed")
+            return
+        st.session_state.pop(ask, None)
+        _forget(note_id)
+        if is_new:
+            st.session_state.pop(f"cn_new_id::{key}", None)
+        st.rerun()
+    if c2.button("Keep it", key=f"cn_del_no::{note_id}"):
+        st.session_state.pop(ask, None)
+        st.rerun()
+
+
+def _render_draft(db, reports, key, n, notes, who, fail, audit):
+    template = n.get("template") if n.get("template") in TEMPLATES else "general"
+    _editor(db, reports, key, n["id"], n, template, notes, who, fail, audit, datetime.date.today(), is_new=False)
 
 
 def _render_new_note(db, reports, key, notes, who, fail, audit, today):
     st = _st()
+    note_id = st.session_state.setdefault(f"cn_new_id::{key}", new_note_id())   # one id per new note, so it is saved to one place
+    existing = next((n for n in notes if n.get("id") == note_id), {})
+    started = bool(existing or st.session_state.get(f"cn_saved::{note_id}"))
     template = st.radio("Type of note", list(TEMPLATES), format_func=lambda k: TEMPLATES[k]["name"], horizontal=True,
-                        index=0 if not notes else 1, key=f"cn_type::{key}")
-    note_id = st.session_state.setdefault(f"cn_new_id::{key}", new_note_id())   # one id per new note, so a double click can't make two
+                        index=list(TEMPLATES).index(existing["template"]) if existing.get("template") in TEMPLATES else (0 if not notes else 1),
+                        key=f"cn_type::{note_id}", disabled=started,
+                        help="Fixed once the note has been saved. Start another note for a different type.")
     signed = [n for n in sort_notes(notes) if n.get("status") == "signed"]
     if signed:
         last = signed[0]
         t = TEMPLATES.get(last.get("template"), TEMPLATES["general"])
-        with st.expander(f"Last visit: {friendly_date(last.get('consultation_date'))} · {t['name']}", expanded=True):
+        with st.expander(f"Last visit: {friendly_date(last.get('consultation_date'))} · {t['name']}", expanded=not started):
             _show_fields(last, t)
             for a in last.get("addenda") or []:
                 st.caption(f"Addendum {a.get('at', '')[:10]}: {a.get('text', '')}")
-    _drawing_section(f"cn_n::{note_id}", note_id, "")
-    with st.form(f"cn_new::{key}::{template}"):
-        d, fields, consent, save, sign = _note_form(f"cn_n::{note_id}::{template}", template, {}, today)
-    if save or sign:
-        _save(db, reports, key, note_id, template, d, fields, consent, sign, {}, notes, who, fail, audit, today)
+    _editor(db, reports, key, note_id, existing, template, notes, who, fail, audit, today, is_new=True)
+    if started and st.button("➕ Start another note", key=f"cn_another::{note_id}",
+                             help="This one stays as a draft under Notes, so you can finish and sign it later."):
+        st.session_state.pop(f"cn_new_id::{key}", None)
+        _forget(note_id)
+        st.rerun()
 
 
 def _render_details(db, reports, key, profile, details, who, fail, audit, today):
