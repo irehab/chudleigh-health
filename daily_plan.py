@@ -653,23 +653,26 @@ PROGRESSION_BLOCKS = {
     "rt-skin": {"type": "habit", "title": "Look after the treatment area",
                 "full": "Follow your radiotherapy team's skin advice. Nothing on the area they haven't okayed", "goals": []},
 }
+PROGRESSION_SAFETY = ("Exercises should feel firm, not stretched: never push into pain or end range. Ease off to the short version or rest if you feel worse the next day. Contact the clinic if pain lasts more than 2 days after exercise, or you notice new tingling, numbness or leg weakness. See your GP or oncology team promptly with new night pain or pain that won't settle, a swollen arm, a fever or if you feel unwell.")
 PROGRESSION_TEMPLATE = {
     "name": "Progression plan", "length": 56, "retests": [21, 56],
     "phases": [
         {"name": "Get ready", "from": 1, "to": 21,
          "note": "These weeks are about going into treatment as strong and comfortable as you can. Practise the arm-overhead position "
-                 "so it's easy on the day. If a day goes wrong, do the short version and move on.",
+                 "so it's easy on the day. If a day goes wrong, do the short version and move on. " + PROGRESSION_SAFETY,
          "week": {"Mon": "rt-strength-a", "Tue": "rt-walk", "Wed": "rt-mobility", "Thu": "rt-strength-a", "Fri": "rt-walk",
                   "Sat": "rt-mobility", "Sun": ""},
          "eat": ["rt-protein", "rt-water"], "habits": ["rt-morning-move", "rt-breathing", "rt-pace"]},
         {"name": "Through treatment", "from": 22, "to": 35,
          "note": "Keep moving, but gently. Tiredness often builds during treatment and for a couple of weeks after. On tired days do "
-                 "the short version: any movement counts. Keep the treatment area free of creams unless your team says otherwise.",
+                 "the short version: any movement counts. Aim for about half to two-thirds of your usual amount, and eat little and often "
+                 "if you're tired. Keep the treatment area free of creams unless your team says otherwise. " + PROGRESSION_SAFETY,
          "week": {"Mon": "rt-strength-a", "Tue": "rt-walk", "Wed": "rt-mobility", "Thu": "rt-walk", "Fri": "rt-strength-a",
                   "Sat": "rt-mobility", "Sun": ""},
          "eat": ["rt-protein", "rt-little-often", "rt-water"], "habits": ["rt-morning-move", "rt-breathing", "rt-pace", "rt-skin"]},
         {"name": "Rebuild", "from": 36, "to": 56,
-         "note": "Treatment is done. We build back up gradually: a little more each week, and the short version whenever you need it.",
+         "note": "Treatment is done. We build back up gradually: a little more each week, and the short version whenever you need it. "
+                 + PROGRESSION_SAFETY,
          "week": {"Mon": "rt-strength-b", "Tue": "rt-walk", "Wed": "rt-mobility", "Thu": "rt-strength-b", "Fri": "rt-walk",
                   "Sat": "rt-mobility", "Sun": ""},
          "eat": ["rt-protein", "rt-water"], "habits": ["rt-morning-move", "rt-breathing", "rt-skin"]},
