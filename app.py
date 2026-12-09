@@ -1959,6 +1959,10 @@ def render_portal_record_editor():
         with r3:
             retest_in = st.date_input("Re-test due on (optional)", value=_as_date(current.get("retest_due")), format="DD/MM/YYYY",
                                       help="Only if you've agreed a re-test with the patient. They get one reminder on this date.")
+        invite_ok = st.checkbox("📧 Email them an invitation to sign in to their portal and request their plan",
+                                value=not current.get("invited_at"),
+                                help="No results needed. The email holds no health details: it tells them how to sign in. "
+                                     "Untick if you've already invited them or will tell them yourself.")
         saved = st.form_submit_button("💾 Save portal record", type="primary", use_container_width=True)
     if not saved:
         return
@@ -2003,6 +2007,23 @@ def render_portal_record_editor():
         st.success(f"Saved. {name.strip()} can now sign in to the portal with a code sent to {email}.")
     except Exception:
         fail("Saving failed. Please try again.", "Saving a portal record failed")
+        return
+    if invite_ok:
+        send_portal_invite(target_id, {**current, **fields})
+
+
+def send_portal_invite(target_id: str, profile: dict):
+    """Email a new patient that their portal is ready (how to sign in, and that they can request their plan). No health details."""
+    if not mailer.email_on():
+        st.warning("The invitation wasn't sent: no email service is set up. Please let the patient know how to sign in.")
+        return
+    try:
+        reminders.send_one("invite", profile, "email")
+        db.collection(REPORTS).document(target_id).set({"invited_at": firestore.SERVER_TIMESTAMP}, merge=True)
+        audit("portal_invite_sent", target_id)
+        st.success(f"Invitation emailed to {profile.get('email')}.")
+    except Exception:
+        fail("The record was saved, but the invitation email couldn't be sent. Please try again.", "Sending a portal invitation failed")
 
 
 def _as_date(value):
@@ -4946,6 +4967,7 @@ elif app_mode == "Secure Patient Mobile Portal":
             render_portal_exercises(lookup_key, client_data)
             render_portal_retest(client_data)
             render_force_plate_progress(lookup_key, client_data)
+            render_portal_plans(lookup_key, client_data)   # a plan can be requested before any results are on file
             render_longevity_invite()
             render_message_settings(lookup_key, client_data)
         else:

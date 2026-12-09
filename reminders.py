@@ -79,7 +79,7 @@ def due(profile: dict, today: datetime.date, channel: str = "email") -> list:
 
 
 def build_email(kind: str, profile: dict):
-    """The email for one reminder ("exercise", "retest" or "results"). Plain text only."""
+    """The email for one reminder ("exercise", "retest" or "results"), or the one-off portal invitation ("invite"). Plain text only."""
     first = (str(profile.get("name") or "").split() or [""])[0].title()
     hello = f"Hello {first}," if first else "Hello,"
     sign_in = f"Sign in to your patient portal at {WEBSITE} (\"Patient login\", at the bottom of any page) with your email address."
@@ -92,6 +92,13 @@ def build_email(kind: str, profile: dict):
         subject = "Your re-test is due at Chudleigh Health Hub"
         lines = [hello, "The re-test you agreed with your clinician is now due.",
                  f"Please call us on {PHONE}, or book online at {WEBSITE}, to arrange a time that suits you.", sign_in]
+    elif kind == "invite":
+        subject = "Your Chudleigh Health Hub patient portal is ready"
+        lines = [hello, "We've set up your own patient portal at Chudleigh Health Hub.", sign_in,
+                 "Once you're in, you can request your bespoke plan, written personally for you by your clinician. "
+                 "Anything else we add for you, such as exercises or results, will appear there too.",
+                 f"If you have any questions, call us on {PHONE}."]
+        return mailer.build(profile["email"], subject, lines, html=False)
     elif kind == "results":
         subject = "New results in your Chudleigh Health Hub portal"
         lines = [hello, "New results from your recent visit are ready in your patient portal.", sign_in,
