@@ -1,0 +1,549 @@
+"""Clinical notes: the clinician's own treatment records, kept on the same patient record as the portal, reports and plans.
+
+What it does
+  - One record per patient. Notes sit under the patient's existing record (longevity_reports/{key}), so their name, email,
+    mobile and services are the ones the rest of the app already uses for invitations, reminders and plans.
+  - Templates: an initial consultation (case history), a follow-up (SOAP) and a general note (phone call, letter, admin).
+  - Draft, then sign. A draft can be edited or deleted. A signed note is locked: it can't be edited or deleted, only added to
+    with a dated addendum carrying the author's name. A fingerprint (SHA-256) of the note is stored when it is signed, and the
+    screen shows whether the note still matches it.
+  - Every opening of a patient's notes, and every save, signature, addendum, deletion and export, goes in the audit log.
+  - Export: the whole clinical record for one patient as a printable page (Print, then Save as PDF), for subject access
+    requests or a transfer to another practitioner.
+  - Patients never see notes: the patient portal doesn't read them. No AI reads or writes them.
+
+Who can see notes
+  NOTES_USERS (Google accounts, separated by commas) limits notes to those people; it needs the Google sign-in (CLINICIAN_AUTH=iap),
+  because only that tells the app who is signed in. Left empty, anyone signed in to the clinician dashboard can see notes, which
+  is right while only one person uses it. With the shared password, notes are signed with NOTES_DEFAULT_AUTHOR.
+
+Record keeping
+  The patient's last consultation date is kept on their record (last_consultation), so the app's 8-year clean-up counts from it.
+  A patient with a date of birth on file is never removed before their 25th birthday (Osteopathic Practice Standard D5).
+
+Stored in Firestore:
+  longevity_reports/{key}/clinical_notes/{note_id}   one document per note
+  longevity_reports/{key}/clinical/details           date of birth, address, GP, emergency contact, occupation, alerts
+
+The functions at the top are plain Python (tested in tests/test_clinical_notes.py); the screens below them need Streamlit.
+"""
+import datetime
+import hashlib
+import json
+import re
+import secrets
+
+from helpers import clean_email, clean_note, clean_uk_mobile, esc, friendly_date
+
+NOTES = "clinical_notes"
+CLINICAL = "clinical"
+DETAILS_DOC = "details"
+FIELD_MAX = 6000            # characters in one box of a note
+DETAIL_MAX = 600
+ADDENDUM_MAX = 3000
+MAX_ADDENDA = 60            # keeps a note well under Firestore's 1 MB limit
+CHILD_KEEP_UNTIL_AGE = 25
+
+CONSENT_LABEL = "Valid consent to examination and treatment obtained"
+
+# Each template: (field key, label, height of the box, placeholder)
+TEMPLATES = {
+    "initial": {
+        "name": "Initial consultation",
+        "fields": [
+            ("pc", "Presenting complaint", 68, "What brings them in, in their words"),
+            ("hpc", "History of presenting complaint", 120, "Onset, mechanism, duration, aggravating/easing, 24-hour pattern, previous episodes"),
+            ("pmh", "Past medical history", 90, "Conditions, surgery, injuries, investigations"),
+            ("meds", "Medication and allergies", 68, ""),
+            ("social", "Family, social and occupational history", 90, "Work, activity, sport, sleep, stress"),
+            ("red_flags", "Red flags / screening", 90, "What was asked and the answers"),
+            ("exam", "Examination findings", 140, "Observation, active/passive movement, palpation, neuro, special tests"),
+            ("assessment", "Assessment / working diagnosis", 90, "Including differentials"),
+            ("treatment", "Treatment given", 90, "Techniques and areas"),
+            ("advice", "Advice and exercises", 90, ""),
+            ("plan", "Plan", 68, "Further treatment, referral, re-assessment"),
+        ],
+        "consent": True,
+    },
+    "follow_up": {
+        "name": "Follow-up (SOAP)",
+        "fields": [
+            ("s", "Subjective", 100, "Response to last treatment, changes, new symptoms"),
+            ("o", "Objective", 100, "Findings today"),
+            ("a", "Assessment", 80, ""),
+            ("p", "Plan and treatment given", 100, ""),
+            ("advice", "Advice and exercises", 80, ""),
+        ],
+        "consent": True,
+    },
+    "general": {
+        "name": "General note",
+        "fields": [("text", "Note", 160, "Phone call, letter, email, cancellation, admin")],
+        "consent": False,
+    },
+}
+
+DETAIL_FIELDS = [
+    ("dob", "Date of birth"),
+    ("address", "Address"),
+    ("gp", "GP and surgery"),
+    ("emergency", "Emergency contact"),
+    ("occupation", "Occupation"),
+    ("alerts", "Alerts (shown at the top of every note)"),
+]
+
+_DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+
+
+# --- Plain logic ---
+def new_note_id() -> str:
+    return "n-" + secrets.token_hex(8)
+
+
+def as_date(value):
+    """An ISO date text (or a date) as a date, or None."""
+    if isinstance(value, datetime.datetime):
+        return value.date()
+    if isinstance(value, datetime.date):
+        return value
+    s = str(value or "").strip()[:10]
+    if _DATE_RE.fullmatch(s):
+        try:
+            return datetime.date.fromisoformat(s)
+        except ValueError:
+            return None
+    return None
+
+
+def can_see_notes(email: str, allowed: set) -> bool:
+    """With no list, anyone signed in to the clinician dashboard. With a list, only those Google accounts."""
+    if not allowed:
+        return True
+    return bool(email) and email.strip().lower() in allowed
+
+
+def clean_fields(template: str, raw: dict) -> dict:
+    """Keep only the template's boxes, tidied and cut to length. Empty boxes are dropped."""
+    out = {}
+    for key, _label, _h, _ph in TEMPLATES[template]["fields"]:
+        text = clean_note((raw or {}).get(key), limit=FIELD_MAX)
+        if text:
+            out[key] = text
+    return out
+
+
+def note_problems(template: str, consultation_date, fields: dict, today: datetime.date) -> list:
+    """Reasons a note can't be saved."""
+    problems = []
+    if template not in TEMPLATES:
+        problems.append("Choose a type of note.")
+        return problems
+    d = as_date(consultation_date)
+    if not d:
+        problems.append("Add the date of the consultation.")
+    elif d > today:
+        problems.append("The consultation date can't be in the future.")
+    if not fields:
+        problems.append("The note is empty.")
+    return problems
+
+
+def fingerprint(note: dict) -> str:
+    """SHA-256 of what was signed: type, consultation date, the boxes, consent and author. Addenda are fingerprinted separately."""
+    payload = {
+        "template": note.get("template"),
+        "consultation_date": note.get("consultation_date"),
+        "fields": note.get("fields") or {},
+        "consent": bool(note.get("consent")),
+        "author": note.get("author") or "",
+    }
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
+def addendum_fingerprint(text: str, by: str, at: str) -> str:
+    return hashlib.sha256(json.dumps([text, by, at], ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
+def is_intact(note: dict) -> bool:
+    """True when a signed note and its addenda still match the fingerprints taken when each was written."""
+    if note.get("status") != "signed":
+        return True
+    if note.get("content_hash") != fingerprint(note):
+        return False
+    return all(a.get("hash") == addendum_fingerprint(a.get("text", ""), a.get("by", ""), a.get("at", "")) for a in note.get("addenda") or [])
+
+
+def sort_notes(notes: list) -> list:
+    """Newest consultation first; notes from the same day by when they were written."""
+    def k(n):
+        return (n.get("consultation_date") or "", str(n.get("created_iso") or ""))
+    return sorted(notes, key=k, reverse=True)
+
+
+def latest_consultation(notes: list) -> str:
+    """The most recent consultation date among the notes, as ISO text, or ''."""
+    dates = [n.get("consultation_date") for n in notes if as_date(n.get("consultation_date"))]
+    return max(dates) if dates else ""
+
+
+def add_years(d: datetime.date, years: int) -> datetime.date:
+    try:
+        return d.replace(year=d.year + years)
+    except ValueError:          # 29 February
+        return d.replace(year=d.year + years, day=28)
+
+
+def protected_as_child(dob, today: datetime.date) -> bool:
+    """True while the patient is under 25: their records must be kept until their 25th birthday, whatever the last contact."""
+    d = as_date(dob)
+    return bool(d) and today < add_years(d, CHILD_KEEP_UNTIL_AGE)
+
+
+def clean_details(raw: dict) -> dict:
+    out = {}
+    for key, _label in DETAIL_FIELDS:
+        if key == "dob":
+            d = as_date((raw or {}).get("dob"))
+            out["dob"] = d.isoformat() if d else ""
+        else:
+            out[key] = clean_note((raw or {}).get(key), limit=DETAIL_MAX)
+    return out
+
+
+def _lines(text: str) -> str:
+    return esc(text).replace("\n", "<br>")
+
+
+def build_record_html(name: str, profile: dict, details: dict, notes: list, exported_by: str, now: datetime.datetime) -> str:
+    """The whole clinical record for one patient as a self-contained page to print or save as PDF."""
+    rows = [("Name", name), ("Email", profile.get("email") or ""), ("Mobile", profile.get("mobile") or "")]
+    for key, label in DETAIL_FIELDS:
+        value = (details or {}).get(key) or ""
+        rows.append((label.split(" (")[0], friendly_date(value) if key == "dob" and value else value))
+    detail_html = "".join(f"<tr><th>{esc(k)}</th><td>{_lines(v)}</td></tr>" for k, v in rows if v)
+    parts = []
+    for n in sort_notes(notes):
+        t = TEMPLATES.get(n.get("template"), TEMPLATES["general"])
+        labels = {k: lab for k, lab, _h, _p in t["fields"]}
+        status = (f"Signed by {esc(n.get('signed_by') or n.get('author'))} on {esc(n.get('signed_iso', '')[:16].replace('T', ' '))}"
+                  if n.get("status") == "signed" else "DRAFT: not signed")
+        body = "".join(f"<h4>{esc(labels.get(k, k))}</h4><p>{_lines(v)}</p>" for k, v in (n.get("fields") or {}).items())
+        if t.get("consent"):
+            body += f"<p><b>{esc(CONSENT_LABEL)}:</b> {'Yes' if n.get('consent') else 'Not recorded'}</p>"
+        for a in n.get("addenda") or []:
+            body += (f"<div class='add'><b>Addendum, {esc(a.get('at', '')[:16].replace('T', ' '))}, {esc(a.get('by'))}</b>"
+                     f"<p>{_lines(a.get('text', ''))}</p></div>")
+        parts.append(f"<section><h3>{esc(friendly_date(n.get('consultation_date')))} · {esc(t['name'])}</h3>"
+                     f"<p class='meta'>Author: {esc(n.get('author'))} · {status}</p>{body}</section>")
+    notes_html = "".join(parts) or "<p>No clinical notes.</p>"
+    return f"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Clinical record: {esc(name)}</title>
+<style>
+body {{ font-family: Lato, Arial, sans-serif; color: #2F3130; max-width: 820px; margin: 24px auto; padding: 0 16px; line-height: 1.45; }}
+h1 {{ font-family: Georgia, serif; font-weight: 600; margin-bottom: 4px; }} h3 {{ margin: 0 0 4px; color: #336E76; }}
+h4 {{ margin: 12px 0 2px; font-size: 14px; }} p {{ margin: 2px 0 6px; }} .meta {{ color: #5E615F; font-size: 13px; }}
+table {{ border-collapse: collapse; margin: 12px 0 20px; }} th {{ text-align: left; padding: 3px 14px 3px 0; vertical-align: top; color: #5E615F; font-weight: 400; }}
+section {{ border-top: 1px solid #E2E4E3; padding: 14px 0; page-break-inside: avoid; }}
+.add {{ background: #F4F4F2; border-left: 3px solid #3D7F88; padding: 6px 10px; margin-top: 8px; }}
+.foot {{ color: #5E615F; font-size: 12px; margin-top: 24px; }}
+</style></head><body>
+<h1>Clinical record</h1>
+<p class="meta">Chudleigh Health Hub · 90 Fore Street, Chudleigh TQ13 0HT · Confidential</p>
+<table>{detail_html}</table>
+{notes_html}
+<p class="foot">Exported {esc(now.strftime('%d %b %Y %H:%M'))} UTC by {esc(exported_by)}.</p>
+</body></html>"""
+
+
+# --- Firestore ---
+def _now_iso() -> str:
+    return datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0).isoformat()
+
+
+def load_notes(db, reports: str, key: str) -> list:
+    return [{"id": d.id, **(d.to_dict() or {})} for d in db.collection(reports).document(key).collection(NOTES).stream()]
+
+
+def load_details(db, reports: str, key: str) -> dict:
+    snap = db.collection(reports).document(key).collection(CLINICAL).document(DETAILS_DOC).get()
+    return (snap.to_dict() or {}) if snap.exists else {}
+
+
+def _touch_profile(db, reports: str, key: str, notes: list):
+    """Keep the patient's last consultation date on their record, so the record clean-up counts from it."""
+    from google.cloud import firestore
+    db.collection(reports).document(key).set(
+        {"last_consultation": latest_consultation([n for n in notes if n.get("status") in ("draft", "signed")]),
+         "updated_at": firestore.SERVER_TIMESTAMP}, merge=True)
+
+
+def delete_all(db, reports: str, key: str):
+    """Remove a patient's notes and clinical details (used by the app's deletion and record clean-up)."""
+    ref = db.collection(reports).document(key)
+    for d in ref.collection(NOTES).stream():
+        d.reference.delete()
+    for d in ref.collection(CLINICAL).stream():
+        d.reference.delete()
+
+
+def export_data(db, reports: str, key: str) -> dict:
+    return {"clinical_details": load_details(db, reports, key), "clinical_notes": sort_notes(load_notes(db, reports, key))}
+
+
+# --- Screens ---
+def _st():
+    import streamlit as st
+    return st
+
+
+def render_clinician(db, reports: str, who: str, fail, audit, pick_patient, allowed: bool, today=None):
+    """The clinical notes screen: choose a patient, see their details and notes, write, sign and add to notes, export."""
+    st = _st()
+    today = as_date(today) or datetime.date.today()
+    if not allowed:
+        st.info("Clinical notes are limited to named clinicians, and you're not one of them. Ask the practice owner to add your Google account.")
+        return
+    key, profile = pick_patient()
+    if not key:
+        return
+    seen_key = f"cn_opened::{key}"
+    if not st.session_state.get(seen_key):
+        audit("clinical_notes_opened", key)
+        st.session_state[seen_key] = True
+    try:
+        notes, details = load_notes(db, reports, key), load_details(db, reports, key)
+    except Exception:
+        fail("Couldn't load this patient's notes. Please try again.", "Clinical notes load failed")
+        return
+    name = profile.get("name") or key
+
+    if details.get("alerts"):
+        st.error(f"⚠️ {details['alerts']}")
+    t_notes, t_new, t_details, t_export = st.tabs(["Notes", "New note", "Patient details", "Export"])
+
+    with t_notes:
+        _render_notes(db, reports, key, notes, who, fail, audit)
+    with t_new:
+        _render_new_note(db, reports, key, notes, who, fail, audit, today)
+    with t_details:
+        _render_details(db, reports, key, profile, details, who, fail, audit, today)
+    with t_export:
+        st.caption("The patient's whole clinical record as a page you can print or save as a PDF. Use it for a subject access request "
+                   "(answer within one month) or to send notes to another practitioner with the patient's consent.")
+        if st.button("Prepare the record", key=f"cn_exp::{key}"):
+            html = build_record_html(name, profile, details, notes, who, datetime.datetime.now(datetime.timezone.utc))
+            audit("clinical_notes_exported", key, notes=len(notes))
+            st.download_button("⬇️ Download the clinical record", data=html, file_name=f"clinical-record-{today.isoformat()}.html",
+                               mime="text/html", key=f"cn_dl::{key}")
+            st.caption("Open the file and choose Print, then Save as PDF. It holds health information: don't leave copies on shared computers.")
+
+
+def _render_notes(db, reports, key, notes, who, fail, audit):
+    st = _st()
+    if not notes:
+        st.info("No notes yet. Use 'New note'.")
+        return
+    drafts = [n for n in notes if n.get("status") != "signed"]
+    if drafts:
+        st.warning(f"{len(drafts)} note(s) not signed yet. Sign each note once it's complete.")
+    for n in sort_notes(notes):
+        t = TEMPLATES.get(n.get("template"), TEMPLATES["general"])
+        signed = n.get("status") == "signed"
+        title = f"{friendly_date(n.get('consultation_date'))} · {t['name']} · " + ("🔒 signed" if signed else "✏️ draft")
+        with st.expander(title, expanded=not signed):
+            if signed:
+                _render_signed(db, reports, key, n, t, who, fail, audit)
+            else:
+                _render_draft(db, reports, key, n, t, notes, who, fail, audit)
+
+
+def _show_fields(n, t):
+    st = _st()
+    labels = {k: lab for k, lab, _h, _p in t["fields"]}
+    for k, v in (n.get("fields") or {}).items():
+        st.markdown(f"**{esc(labels.get(k, k))}**")
+        st.text(v)
+    if t.get("consent"):
+        st.caption(f"{CONSENT_LABEL}: {'yes' if n.get('consent') else 'not recorded'}")
+
+
+def _render_signed(db, reports, key, n, t, who, fail, audit):
+    st = _st()
+    st.caption(f"Author: {n.get('author')} · signed by {n.get('signed_by')} on {str(n.get('signed_iso', ''))[:16].replace('T', ' ')} UTC"
+               + (f" · written {str(n.get('created_iso', ''))[:10]}" if str(n.get("created_iso", ""))[:10] != n.get("consultation_date") else ""))
+    if not is_intact(n):
+        st.error("This note no longer matches the fingerprint taken when it was signed. It may have been changed outside the app.")
+    _show_fields(n, t)
+    for a in n.get("addenda") or []:
+        st.info(f"**Addendum, {a.get('at', '')[:16].replace('T', ' ')} UTC, {a.get('by')}**\n\n{a.get('text', '')}")
+    if len(n.get("addenda") or []) >= MAX_ADDENDA:
+        st.caption("This note has as many addenda as it can hold. Write a general note instead.")
+        return
+    with st.form(f"cn_add::{key}::{n['id']}", clear_on_submit=True):
+        text = st.text_area("Add an addendum (signed notes can't be changed)", max_chars=ADDENDUM_MAX, height=80)
+        if st.form_submit_button("Add addendum"):
+            text = clean_note(text, limit=ADDENDUM_MAX)
+            if not text:
+                st.warning("The addendum is empty.")
+                return
+            from google.cloud import firestore
+            at = _now_iso()
+            entry = {"text": text, "by": who, "at": at, "hash": addendum_fingerprint(text, who, at)}
+            try:
+                db.collection(reports).document(key).collection(NOTES).document(n["id"]).update({"addenda": firestore.ArrayUnion([entry])})
+                audit("clinical_note_addendum", key, note=n["id"])
+            except Exception:
+                fail("The addendum couldn't be saved. Please try again.", "Clinical note addendum failed")
+                return
+            st.rerun()
+
+
+def _note_form(prefix: str, template: str, n: dict, today):
+    """The boxes of a note. Returns (consultation_date, fields, consent, save_pressed, sign_pressed)."""
+    st = _st()
+    t = TEMPLATES[template]
+    d = st.date_input("Consultation date", value=as_date(n.get("consultation_date")) or today, max_value=today, format="DD/MM/YYYY", key=f"{prefix}::date")
+    raw = {}
+    for k, label, h, ph in t["fields"]:
+        raw[k] = st.text_area(label, value=(n.get("fields") or {}).get(k, ""), height=h, max_chars=FIELD_MAX, placeholder=ph, key=f"{prefix}::{k}")
+    consent = st.checkbox(CONSENT_LABEL, value=bool(n.get("consent")), key=f"{prefix}::consent") if t.get("consent") else False
+    c1, c2 = st.columns(2)
+    save = c1.form_submit_button("💾 Save draft", use_container_width=True)
+    sign = c2.form_submit_button("🔒 Sign and lock", type="primary", use_container_width=True,
+                                 help="Once signed, the note can't be changed or deleted. You can add a dated addendum.")
+    return d, clean_fields(template, raw), consent, save, sign
+
+
+def _save(db, reports, key, note_id, template, d, fields, consent, sign, existing, notes, who, fail, audit, today):
+    st = _st()
+    problems = note_problems(template, d, fields, today)
+    if problems:
+        for p in problems:
+            st.warning(p)
+        return
+    if sign and TEMPLATES[template].get("consent") and not consent:
+        st.warning(f"Tick '{CONSENT_LABEL}' before signing, or record in the note why it wasn't obtained and save it as a general note.")
+        return
+    from google.cloud import firestore
+    now = _now_iso()
+    doc = {"template": template, "consultation_date": d.isoformat(), "fields": fields, "consent": bool(consent),
+           "author": existing.get("author") or who, "status": "draft", "updated_at": firestore.SERVER_TIMESTAMP, "updated_by": who}
+    if not existing:
+        doc.update({"created_at": firestore.SERVER_TIMESTAMP, "created_iso": now, "addenda": []})
+    if sign:
+        doc.update({"status": "signed", "signed_by": who, "signed_iso": now, "signed_at": firestore.SERVER_TIMESTAMP})
+        doc["content_hash"] = fingerprint(doc)
+    try:
+        ref = db.collection(reports).document(key).collection(NOTES).document(note_id)
+        if existing:
+            @firestore.transactional
+            def _update(transaction):
+                snap = ref.get(transaction=transaction)
+                if not snap.exists or (snap.to_dict() or {}).get("status") == "signed":
+                    raise PermissionError("already signed")
+                transaction.set(ref, doc, merge=True)
+            _update(db.transaction())
+        else:
+            ref.set(doc)
+        others = [x for x in notes if x.get("id") != note_id] + [{**existing, **doc}]
+        _touch_profile(db, reports, key, others)
+        audit("clinical_note_signed" if sign else "clinical_note_saved", key, note=note_id, template=template)
+        st.session_state.pop(f"cn_new_id::{key}", None)
+    except PermissionError:
+        st.warning("This note has already been signed, so it can't be changed. Reload to see it.")
+        return
+    except Exception:
+        fail("The note couldn't be saved. Please try again.", "Clinical note save failed")
+        return
+    st.rerun()
+
+
+def _render_draft(db, reports, key, n, t, notes, who, fail, audit):
+    st = _st()
+    template = n.get("template") if n.get("template") in TEMPLATES else "general"
+    today = datetime.date.today()
+    with st.form(f"cn_edit::{key}::{n['id']}"):
+        d, fields, consent, save, sign = _note_form(f"cn_e::{n['id']}", template, n, today)
+    if save or sign:
+        _save(db, reports, key, n["id"], template, d, fields, consent, sign, n, notes, who, fail, audit, today)
+    if st.button("🗑️ Delete this draft", key=f"cn_del::{n['id']}"):
+        st.session_state[f"cn_del_ask::{n['id']}"] = True
+    if st.session_state.get(f"cn_del_ask::{n['id']}"):
+        st.warning("Delete this draft for good?")
+        c1, c2 = st.columns(2)
+        if c1.button("Yes, delete it", key=f"cn_del_yes::{n['id']}"):
+            try:
+                ref = db.collection(reports).document(key).collection(NOTES).document(n["id"])
+                snap = ref.get()
+                if snap.exists and (snap.to_dict() or {}).get("status") != "signed":
+                    ref.delete()
+                    _touch_profile(db, reports, key, [x for x in notes if x.get("id") != n["id"]])
+                    audit("clinical_note_draft_deleted", key, note=n["id"])
+            except Exception:
+                fail("The draft couldn't be deleted. Please try again.", "Clinical note draft delete failed")
+                return
+            st.session_state.pop(f"cn_del_ask::{n['id']}", None)
+            st.rerun()
+        if c2.button("Keep it", key=f"cn_del_no::{n['id']}"):
+            st.session_state.pop(f"cn_del_ask::{n['id']}", None)
+            st.rerun()
+
+
+def _render_new_note(db, reports, key, notes, who, fail, audit, today):
+    st = _st()
+    template = st.radio("Type of note", list(TEMPLATES), format_func=lambda k: TEMPLATES[k]["name"], horizontal=True,
+                        index=0 if not notes else 1, key=f"cn_type::{key}")
+    note_id = st.session_state.setdefault(f"cn_new_id::{key}", new_note_id())   # one id per new note, so a double click can't make two
+    signed = [n for n in sort_notes(notes) if n.get("status") == "signed"]
+    if signed:
+        last = signed[0]
+        t = TEMPLATES.get(last.get("template"), TEMPLATES["general"])
+        with st.expander(f"Last visit: {friendly_date(last.get('consultation_date'))} · {t['name']}", expanded=True):
+            _show_fields(last, t)
+            for a in last.get("addenda") or []:
+                st.caption(f"Addendum {a.get('at', '')[:10]}: {a.get('text', '')}")
+    with st.form(f"cn_new::{key}::{template}"):
+        d, fields, consent, save, sign = _note_form(f"cn_n::{note_id}::{template}", template, {}, today)
+    if save or sign:
+        _save(db, reports, key, note_id, template, d, fields, consent, sign, {}, notes, who, fail, audit, today)
+
+
+def _render_details(db, reports, key, profile, details, who, fail, audit, today):
+    st = _st()
+    st.caption("Email and mobile are the same ones the portal, reminders and invitations use: change them here or there. "
+               "Messages still only go to patients who agreed to them (set under 'Patient portal for any patient').")
+    with st.form(f"cn_details::{key}"):
+        c1, c2 = st.columns(2)
+        email_in = c1.text_input("Email", value=profile.get("email") or "", max_chars=254)
+        mobile_in = c2.text_input("Mobile", value=profile.get("mobile") or "", max_chars=20, placeholder="07…")
+        dob_in = st.date_input("Date of birth", value=as_date(details.get("dob")), min_value=datetime.date(1900, 1, 1), max_value=today,
+                               format="DD/MM/YYYY", help="Needed for children's records, which are kept until their 25th birthday.")
+        raw = {"dob": dob_in}
+        for k, label in DETAIL_FIELDS:
+            if k == "dob":
+                continue
+            raw[k] = st.text_area(label, value=details.get(k) or "", max_chars=DETAIL_MAX, height=68 if k in ("address", "alerts") else 40)
+        saved = st.form_submit_button("💾 Save details", type="primary", use_container_width=True)
+    if not saved:
+        return
+    email, mobile = clean_email(email_in), clean_uk_mobile(mobile_in)
+    if email is None:
+        st.warning("That email address doesn't look right.")
+        return
+    if mobile is None:
+        st.warning("That mobile number isn't a UK mobile number (07…).")
+        return
+    if email != (profile.get("email") or "") and not email and profile.get("email"):
+        st.warning("Removing the email stops this patient signing in to their portal. Change it under 'Patient portal for any patient' if you mean to.")
+        return
+    from google.cloud import firestore
+    try:
+        clean = clean_details(raw)
+        ref = db.collection(reports).document(key)
+        ref.collection(CLINICAL).document(DETAILS_DOC).set({**clean, "updated_at": firestore.SERVER_TIMESTAMP, "updated_by": who})
+        ref.set({"email": email, "mobile": mobile, "updated_at": firestore.SERVER_TIMESTAMP}, merge=True)
+        audit("clinical_details_saved", key)
+    except Exception:
+        fail("The details couldn't be saved. Please try again.", "Clinical details save failed")
+        return
+    st.rerun()
