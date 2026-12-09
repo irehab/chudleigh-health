@@ -154,6 +154,8 @@ WORDING_EDITORS = {e.strip().lower() for e in os.environ.get("WORDING_EDITORS", 
 NOTES_USERS = {e.strip().lower() for e in os.environ.get("NOTES_USERS", "").split(",") if e.strip()}
 # The name clinical notes are signed with when the shared clinician password is used (with Google sign-in, each person's own account is used).
 NOTES_DEFAULT_AUTHOR = os.environ.get("NOTES_DEFAULT_AUTHOR", "").strip() or "John Evans, Osteopath (GOsC 6171)"
+# AI suggestions in clinical notes (treatment, management, exercises), using the AI service set above. Set NOTES_AI=off to hide them.
+NOTES_AI = os.environ.get("NOTES_AI", "on").strip().lower() not in ("0", "false", "no", "off")
 AI_SERVICE_PHRASES = {
     "gemini": "Google's Gemini service",
     "gemini-vertex": "Google's Gemini service on Google Cloud",
@@ -4054,8 +4056,14 @@ if app_mode == "Clinician Dashboard" and clinician_gate():
         if db:
             try:
                 _staff = st.session_state.get("clinician_email") or ""
+                try:
+                    _notes_ai = NOTES_AI and get_ai_client(current_provider()) is not None
+                except Exception:
+                    _notes_ai = False
                 clinical_notes.render_clinician(db, REPORTS, _staff or NOTES_DEFAULT_AUTHOR, fail, audit, _notes_pick_patient,
-                                                allowed=clinical_notes.can_see_notes(_staff, NOTES_USERS))
+                                                allowed=clinical_notes.can_see_notes(_staff, NOTES_USERS),
+                                                ai=(lambda prompt, json_mode=False: generate(prompt, json_mode=json_mode)) if _notes_ai else None,
+                                                ai_label=AI_PROVIDERS.get(current_provider(), ""))
             except Exception:  # a problem in the notes panel must never stop the rest of the dashboard loading
                 fail("The clinical notes couldn't load. The rest of the dashboard is unaffected.", "Clinical notes panel failed")
         else:

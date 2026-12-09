@@ -136,6 +136,39 @@ def test_note_state_spots_changes():
     assert a != cn.note_state("follow_up", D(2026, 12, 8), {"s": "x"}, True, "")
 
 
+def test_ai_needs_an_assessment_and_sends_no_identifiers():
+    assert not cn.can_suggest("follow_up", {"s": "better"})
+    assert cn.can_suggest("follow_up", {"a": "Mechanical LBP"})
+    assert cn.can_suggest("initial", {"assessment": "Facet irritation"})
+    assert not cn.can_suggest("general", {"text": "x"})
+    prompt = cn.ai_suggestion_prompt("follow_up", {"a": "Mechanical LBP", "s": "Sitting worse"}, "On warfarin", 47)
+    assert "Assessment: Mechanical LBP" in prompt and "Age: 47 years" in prompt and "On warfarin" in prompt
+    assert cn.age_years("1979-12-10", TODAY) == 46 and cn.age_years("1979-12-09", TODAY) == 47 and cn.age_years("", TODAY) is None
+
+
+def test_ai_reply_checked():
+    reply = """```json
+{"treatment": ["STM lumbar paraspinals", 5, ""], "management": ["Stay active"], "exercises": [{"name": "Cat-camel", "dose": "2 x 10", "cue": "Slow"},
+ {"name": ""}, "junk"], "cautions": ["Check anticoagulation before HVT"], "referral": "If saddle anaesthesia", "extra": "ignored"}
+```"""
+    out = cn.parse_suggestions(reply)
+    assert out["treatment"] == ["STM lumbar paraspinals"] and out["exercises"] == [{"name": "Cat-camel", "dose": "2 x 10", "cue": "Slow"}]
+    assert "extra" not in out and out["referral"] == "If saddle anaesthesia"
+    assert cn.exercise_lines(out["exercises"]) == "- Cat-camel: 2 x 10 (Slow)"
+    for bad in ("not json", "[]", '{"treatment": []}'):
+        try:
+            cn.parse_suggestions(bad)
+            raise AssertionError(bad)
+        except ValueError:
+            pass
+
+
+def test_export_says_when_ai_was_used():
+    html = cn.build_record_html("T", {}, {}, [signed_note(ai_assisted=True)], "J", datetime.datetime(2026, 12, 9))
+    assert "AI suggestions were used" in html
+    assert "AI suggestions" not in cn.build_record_html("T", {}, {}, [signed_note()], "J", datetime.datetime(2026, 12, 9))
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for t in tests:
