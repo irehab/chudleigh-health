@@ -14,7 +14,12 @@ What it does
     stylus. It is kept with the note, shown with it, included in the export and locked by the signature like the typed boxes.
   - Export: the whole clinical record for one patient as a printable page (Print, then Save as PDF), for subject access
     requests or a transfer to another practitioner.
-  - Patients never see notes: the patient portal doesn't read them. No AI reads or writes them.
+  - Patients never see notes: the patient portal doesn't read them.
+  - AI suggestions (clinician only, optional): once a note has an assessment, the clinician can ask the app's AI service for
+    treatment, management and exercise suggestions. Only the clinical boxes, the alerts and the patient's age in years are sent:
+    never their name, date of birth or contact details. Nothing goes into the note unless the clinician adds it, and a note
+    that used a suggestion says so in the export. The exercise list is written so it can be built quickly in VALD's Program
+    Builder (VALD has no way for other software to create programmes).
 
 Who can see notes
   NOTES_USERS (Google accounts, separated by commas) limits notes to those people; it needs the Google sign-in (CLINICIAN_AUTH=iap),
@@ -41,7 +46,7 @@ import re
 import secrets
 import time
 
-from helpers import clean_email, clean_note, clean_uk_mobile, esc, friendly_date
+from helpers import clean_email, clean_note, clean_uk_mobile, esc, friendly_date, strip_code_fences
 
 NOTES = "clinical_notes"
 CLINICAL = "clinical"
@@ -239,6 +244,84 @@ def clean_details(raw: dict) -> dict:
     return out
 
 
+ASSESSMENT_FIELD = {"initial": "assessment", "follow_up": "a"}
+AI_LIST_MAX, AI_ITEM_MAX = 8, 300
+
+
+def can_suggest(template: str, fields: dict) -> bool:
+    """AI suggestions need an assessment or working diagnosis first."""
+    return bool((fields or {}).get(ASSESSMENT_FIELD.get(template, "")))
+
+
+def age_years(dob, today: datetime.date):
+    d = as_date(dob)
+    if not d:
+        return None
+    return today.year - d.year - ((today.month, today.day) < (d.month, d.day))
+
+
+def ai_suggestion_prompt(template: str, fields: dict, alerts: str = "", age=None) -> str:
+    """The request sent to the AI: the note's clinical boxes only. No name, date of birth or contact details."""
+    labels = {k: lab for k, lab, _h, _p in TEMPLATES[template]["fields"]}
+    boxes = "\n".join(f"{labels.get(k, k)}: {v}" for k, v in (fields or {}).items())
+    context = []
+    if age is not None:
+        context.append(f"Age: {age} years")
+    if alerts:
+        context.append(f"Clinical alerts: {alerts}")
+    return f"""You are assisting a registered osteopath in a UK private musculoskeletal clinic. The clinician has written the note below
+and wants suggestions they will review, edit and take responsibility for. Suggest options; do not make a diagnosis of your own.
+
+Base suggestions on current UK guidance and evidence (for example NICE guidance where it applies) and on what is within an
+osteopath's scope of practice. Be specific and practical. Point out anything in the note that should be checked before treating
+(possible red flags, contraindications or precautions from the alerts, e.g. anticoagulants or osteoporosis before high-velocity
+techniques) and when onward referral would be appropriate. If the note is too thin to suggest safely, say so in "cautions".
+
+Exercises: name each one as it is commonly called (so it can be found in an exercise library such as VALD's Program Builder),
+with a starting dose and one coaching cue. Keep to 3 to 6 exercises suited to the presentation and stage.
+
+{chr(10).join(context)}
+{boxes}
+
+Reply with JSON only, in this form:
+{{"treatment": ["manual therapy options for this visit"], "management": ["advice, education, activity modification, expected course, review"],
+ "exercises": [{{"name": "...", "dose": "e.g. 2 x 10, daily", "cue": "..."}}],
+ "cautions": ["things to check or rule out"], "referral": "when to refer onward, or empty"}}"""
+
+
+def parse_suggestions(text: str) -> dict:
+    """The AI's reply, checked: only the expected keys, plain text, short lists. Raises ValueError if it can't be read."""
+    try:
+        data = json.loads(strip_code_fences(text))
+    except (ValueError, TypeError):
+        raise ValueError("The AI's reply couldn't be read. Please try again.")
+    if not isinstance(data, dict):
+        raise ValueError("The AI's reply couldn't be read. Please try again.")
+
+    def items(key):
+        out = []
+        for v in (data.get(key) or [])[:AI_LIST_MAX] if isinstance(data.get(key), list) else []:
+            t = clean_note(v, limit=AI_ITEM_MAX, single_line=True) if isinstance(v, str) else ""
+            if t:
+                out.append(t)
+        return out
+    exercises = []
+    for e in (data.get("exercises") or [])[:AI_LIST_MAX] if isinstance(data.get("exercises"), list) else []:
+        if isinstance(e, dict) and clean_note(e.get("name"), limit=120, single_line=True):
+            exercises.append({k: clean_note(e.get(k), limit=lim, single_line=True) for k, lim in (("name", 120), ("dose", 80), ("cue", 200))})
+    out = {"treatment": items("treatment"), "management": items("management"), "exercises": exercises, "cautions": items("cautions"),
+           "referral": clean_note(data.get("referral"), limit=AI_ITEM_MAX, single_line=True) if isinstance(data.get("referral"), str) else ""}
+    if not any(out.values()):
+        raise ValueError("The AI didn't suggest anything for this note. Add more detail and try again.")
+    return out
+
+
+def exercise_lines(exercises: list) -> str:
+    """The exercise list as plain lines, to paste into a note or build in VALD."""
+    return "\n".join(f"- {e['name']}" + (f": {e['dose']}" if e.get("dose") else "") + (f" ({e['cue']})" if e.get("cue") else "")
+                     for e in exercises)
+
+
 def _lines(text: str) -> str:
     return esc(text).replace("\n", "<br>")
 
@@ -259,6 +342,8 @@ def build_record_html(name: str, profile: dict, details: dict, notes: list, expo
         body = "".join(f"<h4>{esc(labels.get(k, k))}</h4><p>{_lines(v)}</p>" for k, v in (n.get("fields") or {}).items())
         if n.get("drawing"):
             body += f"<h4>Drawing</h4><p><img alt='Drawing' style='max-width:100%;border:1px solid #E2E4E3' src='data:image/png;base64,{esc(n['drawing'])}'></p>"
+        if n.get("ai_assisted"):
+            body += "<p class='meta'>AI suggestions were used in preparing this note. The clinician reviewed and edited them.</p>"
         if t.get("consent"):
             body += f"<p><b>{esc(CONSENT_LABEL)}:</b> {'Yes' if n.get('consent') else 'Not recorded'}</p>"
         for a in n.get("addenda") or []:
@@ -374,8 +459,10 @@ def _show_drawing(n):
             _st().caption("The drawing on this note couldn't be shown.")
 
 
-def render_clinician(db, reports: str, who: str, fail, audit, pick_patient, allowed: bool, today=None):
-    """The clinical notes screen: choose a patient, see their details and notes, write, sign and add to notes, export."""
+def render_clinician(db, reports: str, who: str, fail, audit, pick_patient, allowed: bool, today=None, ai=None, ai_label: str = ""):
+    """The clinical notes screen: choose a patient, see their details and notes, write, sign and add to notes, export.
+
+    ai: optional callable(prompt, json_mode=bool) -> str (the app's generate()); without it there are no AI suggestions."""
     st = _st()
     today = as_date(today) or datetime.date.today()
     if not allowed:
@@ -399,10 +486,11 @@ def render_clinician(db, reports: str, who: str, fail, audit, pick_patient, allo
         st.error(f"⚠️ {details['alerts']}")
     t_notes, t_new, t_details, t_export = st.tabs(["Notes", "New note", "Patient details", "Export"])
 
+    ctx = {"ai": ai, "ai_label": ai_label, "alerts": details.get("alerts") or "", "age": age_years(details.get("dob"), today)}
     with t_notes:
-        _render_notes(db, reports, key, notes, who, fail, audit)
+        _render_notes(db, reports, key, notes, who, fail, audit, ctx)
     with t_new:
-        _render_new_note(db, reports, key, notes, who, fail, audit, today)
+        _render_new_note(db, reports, key, notes, who, fail, audit, today, ctx)
     with t_details:
         _render_details(db, reports, key, profile, details, who, fail, audit, today)
     with t_export:
@@ -416,7 +504,7 @@ def render_clinician(db, reports: str, who: str, fail, audit, pick_patient, allo
             st.caption("Open the file and choose Print, then Save as PDF. It holds health information: don't leave copies on shared computers.")
 
 
-def _render_notes(db, reports, key, notes, who, fail, audit):
+def _render_notes(db, reports, key, notes, who, fail, audit, ctx=None):
     st = _st()
     if not notes:
         st.info("No notes yet. Use 'New note'.")
@@ -436,7 +524,7 @@ def _render_notes(db, reports, key, notes, who, fail, audit):
             if signed:
                 _render_signed(db, reports, key, n, t, who, fail, audit)
             else:
-                _render_draft(db, reports, key, n, notes, who, fail, audit)
+                _render_draft(db, reports, key, n, notes, who, fail, audit, ctx)
 
 
 def _show_fields(n, t):
@@ -493,11 +581,11 @@ def uk_time(ts: float) -> str:
     return t.strftime("%H:%M")
 
 
-def note_state(template: str, consultation_date, fields: dict, consent: bool, drawing: str) -> dict:
+def note_state(template: str, consultation_date, fields: dict, consent: bool, drawing: str, ai_assisted: bool = False) -> dict:
     """What a note holds, to tell whether it has changed since it was last saved."""
     d = as_date(consultation_date)
     return {"template": template, "consultation_date": d.isoformat() if d else "", "fields": dict(fields or {}),
-            "consent": bool(consent), "drawing": drawing or ""}
+            "consent": bool(consent), "drawing": drawing or "", "ai_assisted": bool(ai_assisted)}
 
 
 def _write_note(db, reports, key, note_id, state: dict, who: str, sign: bool) -> bool:
@@ -526,11 +614,11 @@ def _write_note(db, reports, key, note_id, state: dict, who: str, sign: bool) ->
 
 def _forget(note_id: str):
     st = _st()
-    for k in (f"cn_saved::{note_id}", f"cn_saved_at::{note_id}", f"cn_draw::{note_id}"):
+    for k in (f"cn_saved::{note_id}", f"cn_saved_at::{note_id}", f"cn_draw::{note_id}", f"cn_ai::{note_id}", f"cn_ai_used::{note_id}"):
         st.session_state.pop(k, None)
 
 
-def _editor(db, reports, key, note_id, existing: dict, template: str, notes, who, fail, audit, today, is_new: bool):
+def _editor(db, reports, key, note_id, existing: dict, template: str, notes, who, fail, audit, today, is_new: bool, ctx=None):
     """A note being written. It saves itself as a draft whenever a box changes (when you move to the next box), and when the
     drawing is attached. 'Save draft' saves straight away; 'Sign and lock' signs it."""
     st = _st()
@@ -541,20 +629,24 @@ def _editor(db, reports, key, note_id, existing: dict, template: str, notes, who
                       format="DD/MM/YYYY", key=f"{prefix}::date")
     raw = {}
     for k, label, h, ph in t["fields"]:
-        raw[k] = st.text_area(label, value=(existing.get("fields") or {}).get(k, ""), height=h, max_chars=FIELD_MAX, placeholder=ph,
-                              key=f"{prefix}::{k}")
+        wkey = f"{prefix}::{k}"
+        if wkey not in st.session_state:          # set once, so an AI suggestion can be added to the box without a clash
+            st.session_state[wkey] = (existing.get("fields") or {}).get(k, "")
+        raw[k] = st.text_area(label, height=h, max_chars=FIELD_MAX, placeholder=ph, key=wkey)
     consent = st.checkbox(CONSENT_LABEL, value=bool(existing.get("consent")), key=f"{prefix}::consent") if t.get("consent") else False
+    _ai_section(key, note_id, prefix, template, clean_fields(template, raw), ctx or {}, fail, audit)
     c1, c2 = st.columns(2)
     save_now = c1.button("💾 Save draft", key=f"{prefix}::save", use_container_width=True)
     sign = c2.button("🔒 Sign and lock", key=f"{prefix}::sign", type="primary", use_container_width=True,
                      help="Once signed, the note can't be changed or deleted. You can add a dated addendum.")
 
-    state = note_state(template, d, clean_fields(template, raw), consent, _held_drawing(note_id, existing.get("drawing") or ""))
+    state = note_state(template, d, clean_fields(template, raw), consent, _held_drawing(note_id, existing.get("drawing") or ""),
+                       bool(existing.get("ai_assisted") or st.session_state.get(f"cn_ai_used::{note_id}")))
     saved_key, at_key = f"cn_saved::{note_id}", f"cn_saved_at::{note_id}"
     last = st.session_state.get(saved_key)
     if last is None and existing:
         last = note_state(existing.get("template"), existing.get("consultation_date"), existing.get("fields"), existing.get("consent"),
-                          existing.get("drawing"))
+                          existing.get("drawing"), existing.get("ai_assisted"))
     has_content = bool(state["fields"] or state["drawing"])
 
     if sign:
@@ -607,6 +699,70 @@ def _editor(db, reports, key, note_id, existing: dict, template: str, notes, who
         _discard(db, reports, key, note_id, notes, fail, audit, is_new)
 
 
+# Which box each kind of suggestion is added to
+AI_TARGETS = {
+    "initial": {"treatment": "treatment", "management": "plan", "exercises": "advice"},
+    "follow_up": {"treatment": "p", "management": "p", "exercises": "advice"},
+}
+
+
+def _add_to_box(widget_key: str, text: str, note_id: str):
+    """Button callback: add a suggestion to the end of a box (runs before the page redraws, so the box shows it)."""
+    st = _st()
+    current = (st.session_state.get(widget_key) or "").rstrip()
+    st.session_state[widget_key] = (current + "\n" + text if current else text)[:FIELD_MAX]
+    st.session_state[f"cn_ai_used::{note_id}"] = True
+
+
+def _ai_section(key, note_id, prefix, template, fields, ctx, fail, audit):
+    st = _st()
+    ai = ctx.get("ai")
+    if not ai or template not in AI_TARGETS:
+        return
+    held = f"cn_ai::{note_id}"
+    with st.container(border=True):
+        st.markdown("**✨ AI suggestions**")
+        if not can_suggest(template, fields):
+            st.caption("Write the assessment or working diagnosis first, then ask for treatment, management and exercise ideas.")
+            return
+        if st.button("✨ Suggest treatment, management and exercises", key=f"{prefix}::ai"):
+            with st.spinner("Asking the AI…"):
+                try:
+                    reply = ai(ai_suggestion_prompt(template, fields, ctx.get("alerts", ""), ctx.get("age")), json_mode=True)
+                    st.session_state[held] = parse_suggestions(reply)
+                    audit("clinical_note_ai_suggest", key, note=note_id)
+                except ValueError as e:
+                    st.warning(str(e))
+                except Exception:
+                    fail("The AI couldn't make suggestions just now. Please try again.", "Clinical note AI suggestion failed", ai=True)
+        sugg = st.session_state.get(held)
+        if not sugg:
+            st.caption("Only the note's clinical boxes, any alerts and the patient's age are sent: never their name, date of birth or contact details.")
+            return
+        labels = {k: lab for k, lab, _h, _p in TEMPLATES[template]["fields"]}
+        targets = AI_TARGETS[template]
+        if sugg.get("cautions"):
+            st.warning("**Check first**\n\n" + "\n".join(f"- {c}" for c in sugg["cautions"]))
+        for kind, title in (("treatment", "Treatment options"), ("management", "Management")):
+            if sugg.get(kind):
+                st.markdown(f"**{title}**\n\n" + "\n".join(f"- {esc(x)}" for x in sugg[kind]))
+                st.button(f"Add to '{labels[targets[kind]]}'", key=f"{prefix}::ai_add_{kind}", on_click=_add_to_box,
+                          args=(f"{prefix}::{targets[kind]}", "\n".join(f"- {x}" for x in sugg[kind]), note_id))
+        if sugg.get("exercises"):
+            lines = exercise_lines(sugg["exercises"])
+            st.markdown("**Exercises**\n\n" + "\n".join(f"- **{esc(e['name'])}**" + (f": {esc(e['dose'])}" if e.get("dose") else "")
+                                                         + (f" · {esc(e['cue'])}" if e.get("cue") else "") for e in sugg["exercises"]))
+            st.button(f"Add to '{labels[targets['exercises']]}'", key=f"{prefix}::ai_add_ex", on_click=_add_to_box,
+                      args=(f"{prefix}::{targets['exercises']}", lines, note_id))
+            st.caption("To give these in VALD: open Program Builder in VALD Hub, search each name, set the dose, assign it to the patient, "
+                       "then paste the programme link into their portal record. Copy the list here:")
+            st.code(lines, language=None)
+        if sugg.get("referral"):
+            st.info(f"**Referral:** {sugg['referral']}")
+        st.caption(f"Suggestions from {ctx.get('ai_label') or 'the AI service'}. Check them against your own assessment: you're responsible "
+                   "for what goes in the note. Nothing is added unless you press Add, and the note will say AI suggestions were used.")
+
+
 def _discard(db, reports, key, note_id, notes, fail, audit, is_new):
     st = _st()
     ask = f"cn_del_ask::{note_id}"
@@ -637,12 +793,12 @@ def _discard(db, reports, key, note_id, notes, fail, audit, is_new):
         st.rerun()
 
 
-def _render_draft(db, reports, key, n, notes, who, fail, audit):
+def _render_draft(db, reports, key, n, notes, who, fail, audit, ctx=None):
     template = n.get("template") if n.get("template") in TEMPLATES else "general"
-    _editor(db, reports, key, n["id"], n, template, notes, who, fail, audit, datetime.date.today(), is_new=False)
+    _editor(db, reports, key, n["id"], n, template, notes, who, fail, audit, datetime.date.today(), is_new=False, ctx=ctx)
 
 
-def _render_new_note(db, reports, key, notes, who, fail, audit, today):
+def _render_new_note(db, reports, key, notes, who, fail, audit, today, ctx=None):
     st = _st()
     note_id = st.session_state.setdefault(f"cn_new_id::{key}", new_note_id())   # one id per new note, so it is saved to one place
     existing = next((n for n in notes if n.get("id") == note_id), {})
@@ -659,7 +815,7 @@ def _render_new_note(db, reports, key, notes, who, fail, audit, today):
             _show_fields(last, t)
             for a in last.get("addenda") or []:
                 st.caption(f"Addendum {a.get('at', '')[:10]}: {a.get('text', '')}")
-    _editor(db, reports, key, note_id, existing, template, notes, who, fail, audit, today, is_new=True)
+    _editor(db, reports, key, note_id, existing, template, notes, who, fail, audit, today, is_new=True, ctx=ctx)
     if started and st.button("➕ Start another note", key=f"cn_another::{note_id}",
                              help="This one stays as a draft under Notes, so you can finish and sign it later."):
         st.session_state.pop(f"cn_new_id::{key}", None)
