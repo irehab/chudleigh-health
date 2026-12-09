@@ -459,7 +459,8 @@ def _show_drawing(n):
             _st().caption("The drawing on this note couldn't be shown.")
 
 
-def render_clinician(db, reports: str, who: str, fail, audit, pick_patient, allowed: bool, today=None, ai=None, ai_label: str = ""):
+def render_clinician(db, reports: str, who: str, fail, audit, pick_patient, allowed: bool, today=None, ai=None, ai_label: str = "",
+                     ai_off_reason: str = ""):
     """The clinical notes screen: choose a patient, see their details and notes, write, sign and add to notes, export.
 
     ai: optional callable(prompt, json_mode=bool) -> str (the app's generate()); without it there are no AI suggestions."""
@@ -486,7 +487,7 @@ def render_clinician(db, reports: str, who: str, fail, audit, pick_patient, allo
         st.error(f"⚠️ {details['alerts']}")
     t_notes, t_new, t_details, t_export = st.tabs(["Notes", "New note", "Patient details", "Export"])
 
-    ctx = {"ai": ai, "ai_label": ai_label, "alerts": details.get("alerts") or "", "age": age_years(details.get("dob"), today)}
+    ctx = {"ai": ai, "ai_label": ai_label, "ai_off": ai_off_reason, "alerts": details.get("alerts") or "", "age": age_years(details.get("dob"), today)}
     with t_notes:
         _render_notes(db, reports, key, notes, who, fail, audit, ctx)
     with t_new:
@@ -717,15 +718,20 @@ def _add_to_box(widget_key: str, text: str, note_id: str):
 def _ai_section(key, note_id, prefix, template, fields, ctx, fail, audit):
     st = _st()
     ai = ctx.get("ai")
-    if not ai or template not in AI_TARGETS:
+    if template not in AI_TARGETS:
+        st.caption("✨ AI suggestions are on Initial consultation and Follow-up notes.")
         return
     held = f"cn_ai::{note_id}"
     with st.container(border=True):
         st.markdown("**✨ AI suggestions**")
-        if not can_suggest(template, fields):
-            st.caption("Write the assessment or working diagnosis first, then ask for treatment, management and exercise ideas.")
+        if not ai:
+            st.warning("AI suggestions aren't available because " + (ctx.get("ai_off") or "no AI service is set up on the server."))
             return
-        if st.button("✨ Suggest treatment, management and exercises", key=f"{prefix}::ai"):
+        ready = can_suggest(template, fields)
+        if not ready:
+            label = dict((k, lab) for k, lab, _h, _p in TEMPLATES[template]["fields"])[ASSESSMENT_FIELD[template]]
+            st.caption(f"Fill in '{label}' and tap outside the box, then press the button.")
+        if st.button("✨ Suggest treatment, management and exercises", key=f"{prefix}::ai", disabled=not ready):
             with st.spinner("Asking the AI…"):
                 try:
                     reply = ai(ai_suggestion_prompt(template, fields, ctx.get("alerts", ""), ctx.get("age")), json_mode=True)
