@@ -90,6 +90,35 @@ def test_export_escapes_and_includes_everything():
     assert html.index("Phoned") < html.index("Mobs")         # newest first
 
 
+PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+
+
+def test_drawing_checked():
+    assert cn.drawing_from_value({"png": "data:image/png;base64," + PNG}) == PNG
+    for bad in (None, {}, {"png": "data:image/jpeg;base64," + PNG}, {"png": "data:image/png;base64,!!!"},
+                {"png": "data:image/png;base64,aGVsbG8="}):
+        try:
+            cn.drawing_from_value(bad)
+            raise AssertionError(bad)
+        except ValueError:
+            pass
+
+
+def test_drawing_locked_by_signature_and_old_notes_still_match():
+    old = signed_note()                                     # signed before drawings existed: no drawing field
+    assert cn.is_intact(old)
+    n = signed_note(drawing=PNG)
+    assert cn.is_intact(n)
+    n["drawing"] = PNG[:-4] + "AAAA"
+    assert not cn.is_intact(n)
+
+
+def test_export_shows_drawing():
+    n = signed_note(drawing=PNG)
+    html = cn.build_record_html("T", {}, {}, [n], "J", datetime.datetime(2026, 12, 9))
+    assert "data:image/png;base64," + PNG in html
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for t in tests:

@@ -26,6 +26,7 @@ RUN pip install -r requirements.txt
 # Copy only the application code (not .env files, keys, PDFs, tests, etc.). Owned by root, so read-only for appuser.
 COPY app.py serve.py helpers.py mailer.py reminders.py sms.py report_drafts.py daily_plan.py clinical_notes.py ./
 COPY pdf_reader ./pdf_reader
+COPY sketch_component ./sketch_component
 COPY norms ./norms
 
 USER appuser

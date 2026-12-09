@@ -8,6 +8,8 @@ What it does
     with a dated addendum carrying the author's name. A fingerprint (SHA-256) of the note is stored when it is signed, and the
     screen shows whether the note still matches it.
   - Every opening of a patient's notes, and every save, signature, addendum, deletion and export, goes in the audit log.
+  - Drawings: each note can carry one drawing, on a body chart (front and back) or a blank page, drawn with a finger, mouse or
+    stylus. It is kept with the note, shown with it, included in the export and locked by the signature like the typed boxes.
   - Export: the whole clinical record for one patient as a printable page (Print, then Save as PDF), for subject access
     requests or a transfer to another practitioner.
   - Patients never see notes: the patient portal doesn't read them. No AI reads or writes them.
@@ -27,9 +29,12 @@ Stored in Firestore:
 
 The functions at the top are plain Python (tested in tests/test_clinical_notes.py); the screens below them need Streamlit.
 """
+import base64
+import binascii
 import datetime
 import hashlib
 import json
+import os
 import re
 import secrets
 
@@ -43,6 +48,7 @@ DETAIL_MAX = 600
 ADDENDUM_MAX = 3000
 MAX_ADDENDA = 60            # keeps a note well under Firestore's 1 MB limit
 CHILD_KEEP_UNTIL_AGE = 25
+DRAWING_MAX_BYTES = 600_000  # one drawing as a PNG; a busy body chart is usually well under 150 KB
 
 CONSENT_LABEL = "Valid consent to examination and treatment obtained"
 
@@ -157,7 +163,27 @@ def fingerprint(note: dict) -> str:
         "consent": bool(note.get("consent")),
         "author": note.get("author") or "",
     }
+    if note.get("drawing"):          # only when there is one, so notes signed before drawings existed still match
+        payload["drawing"] = hashlib.sha256(note["drawing"].encode("ascii")).hexdigest()
     return hashlib.sha256(json.dumps(payload, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
+def drawing_from_value(value) -> str:
+    """The drawing pad's value as the base64 text of a PNG, ready to store. Raises ValueError if it isn't a PNG or is too big."""
+    url = (value or {}).get("png") if isinstance(value, dict) else None
+    prefix = "data:image/png;base64,"
+    if not isinstance(url, str) or not url.startswith(prefix):
+        raise ValueError("That drawing couldn't be read. Please press ✓ Attach to note again.")
+    b64 = url[len(prefix):]
+    try:
+        raw = base64.b64decode(b64, validate=True)
+    except (binascii.Error, ValueError):
+        raise ValueError("That drawing couldn't be read. Please press ✓ Attach to note again.")
+    if not raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        raise ValueError("That drawing couldn't be read. Please press ✓ Attach to note again.")
+    if len(raw) > DRAWING_MAX_BYTES:
+        raise ValueError("That drawing is too detailed to store. Clear some of it, or split it across two notes.")
+    return b64
 
 
 def addendum_fingerprint(text: str, by: str, at: str) -> str:
@@ -228,6 +254,8 @@ def build_record_html(name: str, profile: dict, details: dict, notes: list, expo
         status = (f"Signed by {esc(n.get('signed_by') or n.get('author'))} on {esc(n.get('signed_iso', '')[:16].replace('T', ' '))}"
                   if n.get("status") == "signed" else "DRAFT: not signed")
         body = "".join(f"<h4>{esc(labels.get(k, k))}</h4><p>{_lines(v)}</p>" for k, v in (n.get("fields") or {}).items())
+        if n.get("drawing"):
+            body += f"<h4>Drawing</h4><p><img alt='Drawing' style='max-width:100%;border:1px solid #E2E4E3' src='data:image/png;base64,{esc(n['drawing'])}'></p>"
         if t.get("consent"):
             body += f"<p><b>{esc(CONSENT_LABEL)}:</b> {'Yes' if n.get('consent') else 'Not recorded'}</p>"
         for a in n.get("addenda") or []:
@@ -294,6 +322,53 @@ def export_data(db, reports: str, key: str) -> dict:
 def _st():
     import streamlit as st
     return st
+
+
+_SKETCH = None
+
+
+def _sketch_pad(key: str, initial: str = ""):
+    """The drawing pad (sketch_component/index.html). Returns its value once ✓ Attach to note has been pressed, else None."""
+    global _SKETCH
+    if _SKETCH is None:
+        import streamlit.components.v1 as components
+        _SKETCH = components.declare_component("note_sketch", path=os.path.join(os.path.dirname(os.path.abspath(__file__)), "sketch_component"))
+    return _SKETCH(key=key, initial=f"data:image/png;base64,{initial}" if initial else "", default=None)
+
+
+def _drawing_section(prefix: str, note_id: str, existing: str):
+    """The 'Add a drawing' switch and pad above a note. Keeps the attached drawing in the session until the note is saved."""
+    st = _st()
+    held = f"cn_draw::{note_id}"
+    on = st.toggle("✏️ Drawing / body chart", value=bool(existing), key=f"{prefix}::drawon",
+                   help="Draw with a finger, mouse or stylus. Red for pain, blue for pins and needles or numbness.")
+    if not on:
+        if existing or st.session_state.get(held):
+            st.caption("The drawing will be removed when you save this note. Switch this back on to keep it.")
+        st.session_state[held] = ""
+        return
+    value = _sketch_pad(f"{prefix}::pad", existing)
+    if value:
+        try:
+            st.session_state[held] = drawing_from_value(value)
+        except ValueError as e:
+            st.warning(str(e))
+    elif held not in st.session_state or st.session_state[held] == "":
+        st.session_state[held] = existing
+    st.caption("✓ A drawing is attached and will be saved with the note." if st.session_state.get(held)
+               else "Draw, then press ✓ Attach to note before saving.")
+
+
+def _held_drawing(note_id: str, existing: str) -> str:
+    return _st().session_state.get(f"cn_draw::{note_id}", existing) or ""
+
+
+def _show_drawing(n):
+    if n.get("drawing"):
+        try:
+            _st().image(base64.b64decode(n["drawing"]), caption="Drawing")
+        except Exception:
+            _st().caption("The drawing on this note couldn't be shown.")
 
 
 def render_clinician(db, reports: str, who: str, fail, audit, pick_patient, allowed: bool, today=None):
@@ -363,6 +438,7 @@ def _show_fields(n, t):
     for k, v in (n.get("fields") or {}).items():
         st.markdown(f"**{esc(labels.get(k, k))}**")
         st.text(v)
+    _show_drawing(n)
     if t.get("consent"):
         st.caption(f"{CONSENT_LABEL}: {'yes' if n.get('consent') else 'not recorded'}")
 
@@ -416,7 +492,8 @@ def _note_form(prefix: str, template: str, n: dict, today):
 
 def _save(db, reports, key, note_id, template, d, fields, consent, sign, existing, notes, who, fail, audit, today):
     st = _st()
-    problems = note_problems(template, d, fields, today)
+    drawing = _held_drawing(note_id, existing.get("drawing") or "")
+    problems = note_problems(template, d, fields if fields or not drawing else {"drawing": True}, today)
     if problems:
         for p in problems:
             st.warning(p)
@@ -427,7 +504,8 @@ def _save(db, reports, key, note_id, template, d, fields, consent, sign, existin
     from google.cloud import firestore
     now = _now_iso()
     doc = {"template": template, "consultation_date": d.isoformat(), "fields": fields, "consent": bool(consent),
-           "author": existing.get("author") or who, "status": "draft", "updated_at": firestore.SERVER_TIMESTAMP, "updated_by": who}
+           "author": existing.get("author") or who, "status": "draft", "updated_at": firestore.SERVER_TIMESTAMP, "updated_by": who,
+           "drawing": drawing}
     if not existing:
         doc.update({"created_at": firestore.SERVER_TIMESTAMP, "created_iso": now, "addenda": []})
     if sign:
@@ -449,6 +527,7 @@ def _save(db, reports, key, note_id, template, d, fields, consent, sign, existin
         _touch_profile(db, reports, key, others)
         audit("clinical_note_signed" if sign else "clinical_note_saved", key, note=note_id, template=template)
         st.session_state.pop(f"cn_new_id::{key}", None)
+        st.session_state.pop(f"cn_draw::{note_id}", None)
     except PermissionError:
         st.warning("This note has already been signed, so it can't be changed. Reload to see it.")
         return
@@ -462,6 +541,7 @@ def _render_draft(db, reports, key, n, t, notes, who, fail, audit):
     st = _st()
     template = n.get("template") if n.get("template") in TEMPLATES else "general"
     today = datetime.date.today()
+    _drawing_section(f"cn_e::{n['id']}", n["id"], n.get("drawing") or "")
     with st.form(f"cn_edit::{key}::{n['id']}"):
         d, fields, consent, save, sign = _note_form(f"cn_e::{n['id']}", template, n, today)
     if save or sign:
@@ -502,6 +582,7 @@ def _render_new_note(db, reports, key, notes, who, fail, audit, today):
             _show_fields(last, t)
             for a in last.get("addenda") or []:
                 st.caption(f"Addendum {a.get('at', '')[:10]}: {a.get('text', '')}")
+    _drawing_section(f"cn_n::{note_id}", note_id, "")
     with st.form(f"cn_new::{key}::{template}"):
         d, fields, consent, save, sign = _note_form(f"cn_n::{note_id}::{template}", template, {}, today)
     if save or sign:
