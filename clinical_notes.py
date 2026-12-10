@@ -18,7 +18,8 @@ What it does
     (short-, medium- and long-term plan, and advice and exercises), shown in their patient portal as "Your plan from your
     clinician". From the same screen the clinician can email the patient their portal login, or tell them their plan is ready.
   - AI suggestions (clinician only, optional): once a note has an assessment, the clinician can ask the app's AI service for
-    treatment, management and exercise suggestions. Only the clinical boxes, the alerts and the patient's age in years are sent:
+    treatment suggestions, a short-, medium- and long-term patient plan (with suggested numbers of treatments, and maintenance in
+    the long term) and exercises. Only the clinical boxes, the alerts and the patient's age in years are sent:
     never their name, date of birth or contact details. Nothing goes into the note unless the clinician adds it, and a note
     that used a suggestion says so in the export. The exercise list is written so it can be built quickly in VALD's Program
     Builder (VALD has no way for other software to create programmes).
@@ -290,6 +291,16 @@ osteopath's scope of practice. Be specific and practical. Point out anything in 
 (possible red flags, contraindications or precautions from the alerts, e.g. anticoagulants or osteoporosis before high-velocity
 techniques) and when onward referral would be appropriate. If the note is too thin to suggest safely, say so in "cautions".
 
+Patient plan: write the short-, medium- and long-term plan in plain language for the patient (it may be shown in their app), as
+2 to 4 short points each:
+- short_term (next 1 to 2 weeks): settling symptoms, what to do and avoid, self-management, and the suggested number and frequency
+  of treatments for this phase (e.g. "2 treatments, one a week").
+- medium_term (next 4 to 6 weeks): rebuilding movement, strength and function, a realistic goal, the suggested number and
+  frequency of treatments as they taper (e.g. "3 to 4 more treatments, every 2 weeks"), and when to re-assess.
+- long_term (3 months and beyond): staying well and preventing recurrence, keeping up exercise and activity, and a suggested
+  maintenance treatment frequency where it is appropriate (e.g. "a maintenance treatment every 6 to 8 weeks"), or say when it isn't needed.
+Base treatment numbers on the presentation, its stage and the evidence; give a range rather than a fixed number.
+
 Exercises: name each one as it is commonly called (so it can be found in an exercise library such as VALD's Program Builder),
 with a starting dose and one coaching cue. Keep to 3 to 6 exercises suited to the presentation and stage.
 
@@ -297,7 +308,8 @@ with a starting dose and one coaching cue. Keep to 3 to 6 exercises suited to th
 {boxes}
 
 Reply with JSON only, in this form:
-{{"treatment": ["manual therapy options for this visit"], "management": ["advice, education, activity modification, expected course, review"],
+{{"treatment": ["manual therapy options for this visit"],
+ "short_term": ["..."], "medium_term": ["..."], "long_term": ["..."],
  "exercises": [{{"name": "...", "dose": "e.g. 2 x 10, daily", "cue": "..."}}],
  "cautions": ["things to check or rule out"], "referral": "when to refer onward, or empty"}}"""
 
@@ -322,7 +334,8 @@ def parse_suggestions(text: str) -> dict:
     for e in (data.get("exercises") or [])[:AI_LIST_MAX] if isinstance(data.get("exercises"), list) else []:
         if isinstance(e, dict) and clean_note(e.get("name"), limit=120, single_line=True):
             exercises.append({k: clean_note(e.get(k), limit=lim, single_line=True) for k, lim in (("name", 120), ("dose", 80), ("cue", 200))})
-    out = {"treatment": items("treatment"), "management": items("management"), "exercises": exercises, "cautions": items("cautions"),
+    out = {"treatment": items("treatment"), "short_term": items("short_term"), "medium_term": items("medium_term"),
+           "long_term": items("long_term"), "exercises": exercises, "cautions": items("cautions"),
            "referral": clean_note(data.get("referral"), limit=AI_ITEM_MAX, single_line=True) if isinstance(data.get("referral"), str) else ""}
     if not any(out.values()):
         raise ValueError("The AI didn't suggest anything for this note. Add more detail and try again.")
@@ -848,8 +861,8 @@ def render_patient(db, reports: str, key: str, fail):
 
 # Which box each kind of suggestion is added to
 AI_TARGETS = {
-    "initial": {"treatment": "treatment", "management": "short", "exercises": "advice"},
-    "follow_up": {"treatment": "p", "management": "short", "exercises": "advice"},
+    "initial": {"treatment": "treatment", "short_term": "short", "medium_term": "medium", "long_term": "long", "exercises": "advice"},
+    "follow_up": {"treatment": "p", "short_term": "short", "medium_term": "medium", "long_term": "long", "exercises": "advice"},
 }
 
 
@@ -859,6 +872,12 @@ def _add_to_box(widget_key: str, text: str, note_id: str):
     current = (st.session_state.get(widget_key) or "").rstrip()
     st.session_state[widget_key] = (current + "\n" + text if current else text)[:FIELD_MAX]
     st.session_state[f"cn_ai_used::{note_id}"] = True
+
+
+def _add_plan(prefix: str, targets: dict, plan: dict, note_id: str):
+    for kind, points in plan.items():
+        if points:
+            _add_to_box(f"{prefix}::{targets[kind]}", "\n".join(f"- {x}" for x in points), note_id)
 
 
 def _ai_section(key, note_id, prefix, template, fields, ctx, fail, audit):
@@ -877,7 +896,7 @@ def _ai_section(key, note_id, prefix, template, fields, ctx, fail, audit):
         if not ready:
             label = dict((k, lab) for k, lab, _h, _p in TEMPLATES[template]["fields"])[ASSESSMENT_FIELD[template]]
             st.caption(f"Fill in '{label}' and tap outside the box, then press the button.")
-        if st.button("✨ Suggest treatment, management and exercises", key=f"{prefix}::ai", disabled=not ready):
+        if st.button("✨ Suggest treatment, plan and exercises", key=f"{prefix}::ai", disabled=not ready):
             with st.spinner("Asking the AI…"):
                 try:
                     reply = ai(ai_suggestion_prompt(template, fields, ctx.get("alerts", ""), ctx.get("age")), json_mode=True)
@@ -895,11 +914,16 @@ def _ai_section(key, note_id, prefix, template, fields, ctx, fail, audit):
         targets = AI_TARGETS[template]
         if sugg.get("cautions"):
             st.warning("**Check first**\n\n" + "\n".join(f"- {c}" for c in sugg["cautions"]))
-        for kind, title in (("treatment", "Treatment options"), ("management", "Management")):
+        plan_kinds = [("short_term", "Short term (next 1–2 weeks)"), ("medium_term", "Medium term (next 4–6 weeks)"),
+                      ("long_term", "Long term and maintenance (3 months and beyond)")]
+        for kind, title in [("treatment", "Treatment options for this visit")] + plan_kinds:
             if sugg.get(kind):
                 st.markdown(f"**{title}**\n\n" + "\n".join(f"- {esc(x)}" for x in sugg[kind]))
                 st.button(f"Add to '{labels[targets[kind]]}'", key=f"{prefix}::ai_add_{kind}", on_click=_add_to_box,
                           args=(f"{prefix}::{targets[kind]}", "\n".join(f"- {x}" for x in sugg[kind]), note_id))
+        if sum(bool(sugg.get(k)) for k, _t in plan_kinds) > 1:
+            st.button("Add the whole patient plan (short, medium and long term)", key=f"{prefix}::ai_add_plan", type="primary",
+                      on_click=_add_plan, args=(prefix, targets, {k: sugg.get(k) for k, _t in plan_kinds}, note_id))
         if sugg.get("exercises"):
             lines = exercise_lines(sugg["exercises"])
             st.markdown("**Exercises**\n\n" + "\n".join(f"- **{esc(e['name'])}**" + (f": {esc(e['dose'])}" if e.get("dose") else "")
