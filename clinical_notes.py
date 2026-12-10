@@ -14,9 +14,12 @@ What it does
     stylus. It is kept with the note, shown with it, included in the export and locked by the signature like the typed boxes.
   - Export: the whole clinical record for one patient as a printable page (Print, then Save as PDF), for subject access
     requests or a transfer to another practitioner.
-  - Patients never see notes: the patient portal doesn't read them.
+  - Patients never see their notes. They see only what the clinician chooses to share: the patient-facing boxes of a signed note
+    (short-, medium- and long-term plan, and advice and exercises), shown in their patient portal as "Your plan from your
+    clinician". From the same screen the clinician can email the patient their portal login, or tell them their plan is ready.
   - AI suggestions (clinician only, optional): once a note has an assessment, the clinician can ask the app's AI service for
-    treatment, management and exercise suggestions. Only the clinical boxes, the alerts and the patient's age in years are sent:
+    treatment suggestions, a short-, medium- and long-term patient plan (with suggested numbers of treatments, and maintenance in
+    the long term) and exercises. Only the clinical boxes, the alerts and the patient's age in years are sent:
     never their name, date of birth or contact details. Nothing goes into the note unless the clinician adds it, and a note
     that used a suggestion says so in the export. The exercise list is written so it can be built quickly in VALD's Program
     Builder (VALD has no way for other software to create programmes).
@@ -50,6 +53,7 @@ from helpers import clean_email, clean_note, clean_uk_mobile, esc, friendly_date
 
 NOTES = "clinical_notes"
 CLINICAL = "clinical"
+CARE_PLANS = "care_plans"   # what the patient sees: longevity_reports/{key}/care_plans/{note_id}
 DETAILS_DOC = "details"
 FIELD_MAX = 6000            # characters in one box of a note
 DETAIL_MAX = 600
@@ -74,8 +78,11 @@ TEMPLATES = {
             ("exam", "Examination findings", 140, "Observation, active/passive movement, palpation, neuro, special tests"),
             ("assessment", "Assessment / working diagnosis", 90, "Including differentials"),
             ("treatment", "Treatment given", 90, "Techniques and areas"),
-            ("advice", "Advice and exercises", 90, ""),
-            ("plan", "Plan", 68, "Further treatment, referral, re-assessment"),
+            ("advice", "Advice and exercises", 90, "Written for the patient: shown in their app if you share this note"),
+            ("short", "Patient plan: short term (next 1–2 weeks)", 68, "Written for the patient: shown in their app if you share this note"),
+            ("medium", "Patient plan: medium term (next 4–6 weeks)", 68, "Written for the patient: shown in their app if you share this note"),
+            ("long", "Patient plan: long term (3 months and beyond)", 68, "Written for the patient: shown in their app if you share this note"),
+            ("plan", "Clinical plan", 68, "Further treatment, referral, re-assessment (not shown to the patient)"),
         ],
         "consent": True,
     },
@@ -86,7 +93,10 @@ TEMPLATES = {
             ("o", "Objective", 100, "Findings today"),
             ("a", "Assessment", 80, ""),
             ("p", "Plan and treatment given", 100, ""),
-            ("advice", "Advice and exercises", 80, ""),
+            ("advice", "Advice and exercises", 80, "Written for the patient: shown in their app if you share this note"),
+            ("short", "Patient plan: short term (next 1–2 weeks)", 68, "Written for the patient: shown in their app if you share this note"),
+            ("medium", "Patient plan: medium term (next 4–6 weeks)", 68, "Written for the patient: shown in their app if you share this note"),
+            ("long", "Patient plan: long term (3 months and beyond)", 68, "Written for the patient: shown in their app if you share this note"),
         ],
         "consent": True,
     },
@@ -96,6 +106,10 @@ TEMPLATES = {
         "consent": False,
     },
 }
+
+# The boxes a patient can see, in the order and with the headings their app shows
+PATIENT_SECTIONS = [("short", "Next 1–2 weeks"), ("medium", "Next 4–6 weeks"), ("long", "3 months and beyond"),
+                    ("advice", "Advice and exercises")]
 
 DETAIL_FIELDS = [
     ("dob", "Date of birth"),
@@ -277,6 +291,16 @@ osteopath's scope of practice. Be specific and practical. Point out anything in 
 (possible red flags, contraindications or precautions from the alerts, e.g. anticoagulants or osteoporosis before high-velocity
 techniques) and when onward referral would be appropriate. If the note is too thin to suggest safely, say so in "cautions".
 
+Patient plan: write the short-, medium- and long-term plan in plain language for the patient (it may be shown in their app), as
+2 to 4 short points each:
+- short_term (next 1 to 2 weeks): settling symptoms, what to do and avoid, self-management, and the suggested number and frequency
+  of treatments for this phase (e.g. "2 treatments, one a week").
+- medium_term (next 4 to 6 weeks): rebuilding movement, strength and function, a realistic goal, the suggested number and
+  frequency of treatments as they taper (e.g. "3 to 4 more treatments, every 2 weeks"), and when to re-assess.
+- long_term (3 months and beyond): staying well and preventing recurrence, keeping up exercise and activity, and a suggested
+  maintenance treatment frequency where it is appropriate (e.g. "a maintenance treatment every 6 to 8 weeks"), or say when it isn't needed.
+Base treatment numbers on the presentation, its stage and the evidence; give a range rather than a fixed number.
+
 Exercises: name each one as it is commonly called (so it can be found in an exercise library such as VALD's Program Builder),
 with a starting dose and one coaching cue. Keep to 3 to 6 exercises suited to the presentation and stage.
 
@@ -284,7 +308,8 @@ with a starting dose and one coaching cue. Keep to 3 to 6 exercises suited to th
 {boxes}
 
 Reply with JSON only, in this form:
-{{"treatment": ["manual therapy options for this visit"], "management": ["advice, education, activity modification, expected course, review"],
+{{"treatment": ["manual therapy options for this visit"],
+ "short_term": ["..."], "medium_term": ["..."], "long_term": ["..."],
  "exercises": [{{"name": "...", "dose": "e.g. 2 x 10, daily", "cue": "..."}}],
  "cautions": ["things to check or rule out"], "referral": "when to refer onward, or empty"}}"""
 
@@ -309,7 +334,8 @@ def parse_suggestions(text: str) -> dict:
     for e in (data.get("exercises") or [])[:AI_LIST_MAX] if isinstance(data.get("exercises"), list) else []:
         if isinstance(e, dict) and clean_note(e.get("name"), limit=120, single_line=True):
             exercises.append({k: clean_note(e.get(k), limit=lim, single_line=True) for k, lim in (("name", 120), ("dose", 80), ("cue", 200))})
-    out = {"treatment": items("treatment"), "management": items("management"), "exercises": exercises, "cautions": items("cautions"),
+    out = {"treatment": items("treatment"), "short_term": items("short_term"), "medium_term": items("medium_term"),
+           "long_term": items("long_term"), "exercises": exercises, "cautions": items("cautions"),
            "referral": clean_note(data.get("referral"), limit=AI_ITEM_MAX, single_line=True) if isinstance(data.get("referral"), str) else ""}
     if not any(out.values()):
         raise ValueError("The AI didn't suggest anything for this note. Add more detail and try again.")
@@ -320,6 +346,15 @@ def exercise_lines(exercises: list) -> str:
     """The exercise list as plain lines, to paste into a note or build in VALD."""
     return "\n".join(f"- {e['name']}" + (f": {e['dose']}" if e.get("dose") else "") + (f" ({e['cue']})" if e.get("cue") else "")
                      for e in exercises)
+
+
+def care_plan_from_note(note: dict) -> dict:
+    """What the patient sees from a note: the patient-facing boxes only, or {} if it has none."""
+    fields = note.get("fields") or {}
+    plan = {k: fields[k] for k, _t in PATIENT_SECTIONS if fields.get(k)}
+    if not plan:
+        return {}
+    return {**plan, "consultation_date": note.get("consultation_date") or "", "clinician": note.get("author") or ""}
 
 
 def _lines(text: str) -> str:
@@ -342,6 +377,8 @@ def build_record_html(name: str, profile: dict, details: dict, notes: list, expo
         body = "".join(f"<h4>{esc(labels.get(k, k))}</h4><p>{_lines(v)}</p>" for k, v in (n.get("fields") or {}).items())
         if n.get("drawing"):
             body += f"<h4>Drawing</h4><p><img alt='Drawing' style='max-width:100%;border:1px solid #E2E4E3' src='data:image/png;base64,{esc(n['drawing'])}'></p>"
+        if n.get("shared_iso"):
+            body += f"<p class='meta'>Advice and plan shared with the patient in their portal on {esc(n['shared_iso'][:10])}.</p>"
         if n.get("ai_assisted"):
             body += "<p class='meta'>AI suggestions were used in preparing this note. The clinician reviewed and edited them.</p>"
         if t.get("consent"):
@@ -393,6 +430,31 @@ def _touch_profile(db, reports: str, key: str, notes: list):
          "updated_at": firestore.SERVER_TIMESTAMP}, merge=True)
 
 
+def load_shared(db, reports: str, key: str) -> dict:
+    """The care plans shown in the patient's portal, by note id."""
+    return {d.id: (d.to_dict() or {}) for d in db.collection(reports).document(key).collection(CARE_PLANS).stream()}
+
+
+def share_note(db, reports: str, key: str, note_id: str, note: dict, who: str) -> bool:
+    """Show a signed note's patient-facing boxes in the patient's portal. Returns False if it has nothing for the patient."""
+    from google.cloud import firestore
+    plan = care_plan_from_note(note)
+    if not plan:
+        return False
+    ref = db.collection(reports).document(key)
+    now = _now_iso()
+    ref.collection(CARE_PLANS).document(note_id).set({**plan, "shared_iso": now, "shared_by": who, "shared_at": firestore.SERVER_TIMESTAMP})
+    ref.collection(NOTES).document(note_id).set({"shared_iso": now, "shared_by": who}, merge=True)
+    ref.set({"care_plan_updated": now}, merge=True)
+    return True
+
+
+def unshare_note(db, reports: str, key: str, note_id: str):
+    ref = db.collection(reports).document(key)
+    ref.collection(CARE_PLANS).document(note_id).delete()
+    ref.collection(NOTES).document(note_id).set({"shared_iso": "", "unshared_iso": _now_iso()}, merge=True)
+
+
 def delete_all(db, reports: str, key: str):
     """Remove a patient's notes and clinical details (used by the app's deletion and record clean-up)."""
     ref = db.collection(reports).document(key)
@@ -400,10 +462,14 @@ def delete_all(db, reports: str, key: str):
         d.reference.delete()
     for d in ref.collection(CLINICAL).stream():
         d.reference.delete()
+    for d in ref.collection(CARE_PLANS).stream():
+        d.reference.delete()
 
 
 def export_data(db, reports: str, key: str) -> dict:
-    return {"clinical_details": load_details(db, reports, key), "clinical_notes": sort_notes(load_notes(db, reports, key))}
+    ref = db.collection(reports).document(key)
+    return {"clinical_details": load_details(db, reports, key), "clinical_notes": sort_notes(load_notes(db, reports, key)),
+            "care_plans_shared": [{"id": d.id, **(d.to_dict() or {})} for d in ref.collection(CARE_PLANS).stream()]}
 
 
 # --- Screens ---
@@ -460,10 +526,11 @@ def _show_drawing(n):
 
 
 def render_clinician(db, reports: str, who: str, fail, audit, pick_patient, allowed: bool, today=None, ai=None, ai_label: str = "",
-                     ai_off_reason: str = ""):
+                     ai_off_reason: str = "", invite=None, notify=None):
     """The clinical notes screen: choose a patient, see their details and notes, write, sign and add to notes, export.
 
-    ai: optional callable(prompt, json_mode=bool) -> str (the app's generate()); without it there are no AI suggestions."""
+    ai: optional callable(prompt, json_mode=bool) -> str (the app's generate()); without it there are no AI suggestions.
+    invite(key, profile): emails the patient their portal login. notify(key, profile) -> str: tells them their plan is ready."""
     st = _st()
     today = as_date(today) or datetime.date.today()
     if not allowed:
@@ -477,7 +544,7 @@ def render_clinician(db, reports: str, who: str, fail, audit, pick_patient, allo
         audit("clinical_notes_opened", key)
         st.session_state[seen_key] = True
     try:
-        notes, details = load_notes(db, reports, key), load_details(db, reports, key)
+        notes, details, shared = load_notes(db, reports, key), load_details(db, reports, key), load_shared(db, reports, key)
     except Exception:
         fail("Couldn't load this patient's notes. Please try again.", "Clinical notes load failed")
         return
@@ -485,9 +552,15 @@ def render_clinician(db, reports: str, who: str, fail, audit, pick_patient, allo
 
     if details.get("alerts"):
         st.error(f"⚠️ {details['alerts']}")
+    just = st.session_state.get(f"cn_just_shared::{key}")
+    if just:
+        st.success("🔒 Note signed, and the advice and patient plan are now in the patient's app.")
+        if _app_login_controls(key, {"profile": profile, "invite": invite, "notify": notify}, f"just::{just}") or \
+                st.button("OK", key=f"cn_just_ok::{just}"):
+            st.session_state.pop(f"cn_just_shared::{key}", None)
     t_notes, t_new, t_details, t_export = st.tabs(["Notes", "New note", "Patient details", "Export"])
 
-    ctx = {"ai": ai, "ai_label": ai_label, "ai_off": ai_off_reason, "alerts": details.get("alerts") or "", "age": age_years(details.get("dob"), today)}
+    ctx = {"ai": ai, "ai_label": ai_label, "ai_off": ai_off_reason, "shared": shared, "profile": profile, "invite": invite, "notify": notify, "alerts": details.get("alerts") or "", "age": age_years(details.get("dob"), today)}
     with t_notes:
         _render_notes(db, reports, key, notes, who, fail, audit, ctx)
     with t_new:
@@ -523,7 +596,7 @@ def _render_notes(db, reports, key, notes, who, fail, audit, ctx=None):
         title = f"{friendly_date(n.get('consultation_date'))} · {t['name']} · " + ("🔒 signed" if signed else "✏️ draft")
         with st.expander(title, expanded=not signed):
             if signed:
-                _render_signed(db, reports, key, n, t, who, fail, audit)
+                _render_signed(db, reports, key, n, t, who, fail, audit, ctx)
             else:
                 _render_draft(db, reports, key, n, notes, who, fail, audit, ctx)
 
@@ -539,7 +612,7 @@ def _show_fields(n, t):
         st.caption(f"{CONSENT_LABEL}: {'yes' if n.get('consent') else 'not recorded'}")
 
 
-def _render_signed(db, reports, key, n, t, who, fail, audit):
+def _render_signed(db, reports, key, n, t, who, fail, audit, ctx=None):
     st = _st()
     st.caption(f"Author: {n.get('author')} · signed by {n.get('signed_by')} on {str(n.get('signed_iso', ''))[:16].replace('T', ' ')} UTC"
                + (f" · written {str(n.get('created_iso', ''))[:10]}" if str(n.get("created_iso", ""))[:10] != n.get("consultation_date") else ""))
@@ -548,6 +621,7 @@ def _render_signed(db, reports, key, n, t, who, fail, audit):
     _show_fields(n, t)
     for a in n.get("addenda") or []:
         st.info(f"**Addendum, {a.get('at', '')[:16].replace('T', ' ')} UTC, {a.get('by')}**\n\n{a.get('text', '')}")
+    _share_controls(db, reports, key, n, who, fail, audit, ctx or {})
     if len(n.get("addenda") or []) >= MAX_ADDENDA:
         st.caption("This note has as many addenda as it can hold. Write a general note instead.")
         return
@@ -582,11 +656,12 @@ def uk_time(ts: float) -> str:
     return t.strftime("%H:%M")
 
 
-def note_state(template: str, consultation_date, fields: dict, consent: bool, drawing: str, ai_assisted: bool = False) -> dict:
+def note_state(template: str, consultation_date, fields: dict, consent: bool, drawing: str, ai_assisted: bool = False,
+               share: bool = False) -> dict:
     """What a note holds, to tell whether it has changed since it was last saved."""
     d = as_date(consultation_date)
     return {"template": template, "consultation_date": d.isoformat() if d else "", "fields": dict(fields or {}),
-            "consent": bool(consent), "drawing": drawing or "", "ai_assisted": bool(ai_assisted)}
+            "consent": bool(consent), "drawing": drawing or "", "ai_assisted": bool(ai_assisted), "share": bool(share)}
 
 
 def _write_note(db, reports, key, note_id, state: dict, who: str, sign: bool) -> bool:
@@ -635,6 +710,10 @@ def _editor(db, reports, key, note_id, existing: dict, template: str, notes, who
             st.session_state[wkey] = (existing.get("fields") or {}).get(k, "")
         raw[k] = st.text_area(label, height=h, max_chars=FIELD_MAX, placeholder=ph, key=wkey)
     consent = st.checkbox(CONSENT_LABEL, value=bool(existing.get("consent")), key=f"{prefix}::consent") if t.get("consent") else False
+    has_patient_boxes = any(k == p for k, *_ in t["fields"] for p, _t in PATIENT_SECTIONS)
+    share = st.checkbox("📲 Show the advice and patient plan in the patient's app when I sign this note", value=existing.get("share", True),
+                        key=f"{prefix}::share", help="Only the 'Advice and exercises' and 'Patient plan' boxes are shown. Clinical boxes never are."
+                        ) if has_patient_boxes else False
     _ai_section(key, note_id, prefix, template, clean_fields(template, raw), ctx or {}, fail, audit)
     c1, c2 = st.columns(2)
     save_now = c1.button("💾 Save draft", key=f"{prefix}::save", use_container_width=True)
@@ -642,12 +721,12 @@ def _editor(db, reports, key, note_id, existing: dict, template: str, notes, who
                      help="Once signed, the note can't be changed or deleted. You can add a dated addendum.")
 
     state = note_state(template, d, clean_fields(template, raw), consent, _held_drawing(note_id, existing.get("drawing") or ""),
-                       bool(existing.get("ai_assisted") or st.session_state.get(f"cn_ai_used::{note_id}")))
+                       bool(existing.get("ai_assisted") or st.session_state.get(f"cn_ai_used::{note_id}")), share)
     saved_key, at_key = f"cn_saved::{note_id}", f"cn_saved_at::{note_id}"
     last = st.session_state.get(saved_key)
     if last is None and existing:
         last = note_state(existing.get("template"), existing.get("consultation_date"), existing.get("fields"), existing.get("consent"),
-                          existing.get("drawing"), existing.get("ai_assisted"))
+                          existing.get("drawing"), existing.get("ai_assisted"), existing.get("share", True))
     has_content = bool(state["fields"] or state["drawing"])
 
     if sign:
@@ -662,6 +741,9 @@ def _editor(db, reports, key, note_id, existing: dict, template: str, notes, who
                 _write_note(db, reports, key, note_id, state, who, sign=True)
                 _touch_profile(db, reports, key, [x for x in notes if x.get("id") != note_id] + [{**state, "status": "signed"}])
                 audit("clinical_note_signed", key, note=note_id, template=template)
+                if share and share_note(db, reports, key, note_id, {**state, "author": existing.get("author") or who}, who):
+                    audit("care_plan_shared", key, note=note_id)
+                    st.session_state[f"cn_just_shared::{key}"] = note_id
             except PermissionError:
                 st.warning("This note has already been signed, so it can't be changed. Reload to see it.")
                 return
@@ -700,10 +782,87 @@ def _editor(db, reports, key, note_id, existing: dict, template: str, notes, who
         _discard(db, reports, key, note_id, notes, fail, audit, is_new)
 
 
+def _app_login_controls(key, ctx, where: str):
+    """After sharing: help the patient get into their app (email their login, or tell them their plan is ready). True if sent."""
+    st = _st()
+    profile = ctx.get("profile") or {}
+    if not profile.get("email"):
+        st.caption("📧 Add the patient's email under 'Patient details' so they can sign in to their app and see this.")
+        return False
+    if not profile.get("invited_at"):
+        if ctx.get("invite") and st.button("📩 Email them their app login", key=f"cn_invite::{where}"):
+            ctx["invite"](key, profile)
+            profile["invited_at"] = True
+            return True
+        return False
+    if ctx.get("notify") and st.button("📩 Tell them their plan is ready", key=f"cn_notify::{where}",
+                                       help="A short email or text with no health details, only if they agreed to care messages."):
+        st.info(ctx["notify"](key, profile))
+        return True
+    return False
+
+
+def _share_controls(db, reports, key, n, who, fail, audit, ctx):
+    st = _st()
+    plan = care_plan_from_note(n)
+    shared = (ctx.get("shared") or {}).get(n["id"])
+    if not plan and not shared:
+        return
+    if shared:
+        st.success(f"📲 The advice and patient plan from this note are in the patient's app (shared {str(shared.get('shared_iso', ''))[:10]}).")
+        _app_login_controls(key, ctx, n["id"])
+        if st.button("Remove from the patient's app", key=f"cn_unshare::{n['id']}"):
+            try:
+                unshare_note(db, reports, key, n["id"])
+                audit("care_plan_unshared", key, note=n["id"])
+            except Exception:
+                fail("It couldn't be removed just now. Please try again.", "Care plan unshare failed")
+                return
+            st.rerun()
+        return
+    if st.button("📲 Show the advice and patient plan in the patient's app", key=f"cn_share::{n['id']}"):
+        try:
+            share_note(db, reports, key, n["id"], n, who)
+            audit("care_plan_shared", key, note=n["id"])
+        except Exception:
+            fail("It couldn't be shared just now. Please try again.", "Care plan share failed")
+            return
+        st.rerun()
+
+
+def render_patient(db, reports: str, key: str, fail):
+    """Patient portal: 'Your plan from your clinician', from the notes the clinician shared. Never shows clinical boxes."""
+    st = _st()
+    try:
+        plans = sorted(load_shared(db, reports, key).values(), key=lambda p: (p.get("consultation_date") or "", p.get("shared_iso") or ""), reverse=True)
+    except Exception:
+        fail("Your plan couldn't be shown just now. Please try again shortly.", "Care plan portal load failed")
+        return
+    if not plans:
+        return
+    st.subheader("🩺 Your plan from your clinician")
+
+    def show(p):
+        for k, title in PATIENT_SECTIONS:
+            if p.get(k):
+                st.markdown(f"**{title}**")
+                st.markdown(esc(p[k]).replace("\n", "  \n"))
+    latest = plans[0]
+    st.caption(f"From your visit on {friendly_date(latest.get('consultation_date'))}" + (f" with {latest['clinician'].split(',')[0]}" if latest.get("clinician") else "")
+               + ". If anything isn't clear, or your symptoms change, call the clinic.")
+    with st.container(border=True):
+        show(latest)
+    if len(plans) > 1:
+        with st.expander("Earlier plans"):
+            for p in plans[1:]:
+                st.markdown(f"##### {friendly_date(p.get('consultation_date'))}")
+                show(p)
+
+
 # Which box each kind of suggestion is added to
 AI_TARGETS = {
-    "initial": {"treatment": "treatment", "management": "plan", "exercises": "advice"},
-    "follow_up": {"treatment": "p", "management": "p", "exercises": "advice"},
+    "initial": {"treatment": "treatment", "short_term": "short", "medium_term": "medium", "long_term": "long", "exercises": "advice"},
+    "follow_up": {"treatment": "p", "short_term": "short", "medium_term": "medium", "long_term": "long", "exercises": "advice"},
 }
 
 
@@ -713,6 +872,12 @@ def _add_to_box(widget_key: str, text: str, note_id: str):
     current = (st.session_state.get(widget_key) or "").rstrip()
     st.session_state[widget_key] = (current + "\n" + text if current else text)[:FIELD_MAX]
     st.session_state[f"cn_ai_used::{note_id}"] = True
+
+
+def _add_plan(prefix: str, targets: dict, plan: dict, note_id: str):
+    for kind, points in plan.items():
+        if points:
+            _add_to_box(f"{prefix}::{targets[kind]}", "\n".join(f"- {x}" for x in points), note_id)
 
 
 def _ai_section(key, note_id, prefix, template, fields, ctx, fail, audit):
@@ -731,7 +896,7 @@ def _ai_section(key, note_id, prefix, template, fields, ctx, fail, audit):
         if not ready:
             label = dict((k, lab) for k, lab, _h, _p in TEMPLATES[template]["fields"])[ASSESSMENT_FIELD[template]]
             st.caption(f"Fill in '{label}' and tap outside the box, then press the button.")
-        if st.button("✨ Suggest treatment, management and exercises", key=f"{prefix}::ai", disabled=not ready):
+        if st.button("✨ Suggest treatment, plan and exercises", key=f"{prefix}::ai", disabled=not ready):
             with st.spinner("Asking the AI…"):
                 try:
                     reply = ai(ai_suggestion_prompt(template, fields, ctx.get("alerts", ""), ctx.get("age")), json_mode=True)
@@ -749,11 +914,16 @@ def _ai_section(key, note_id, prefix, template, fields, ctx, fail, audit):
         targets = AI_TARGETS[template]
         if sugg.get("cautions"):
             st.warning("**Check first**\n\n" + "\n".join(f"- {c}" for c in sugg["cautions"]))
-        for kind, title in (("treatment", "Treatment options"), ("management", "Management")):
+        plan_kinds = [("short_term", "Short term (next 1–2 weeks)"), ("medium_term", "Medium term (next 4–6 weeks)"),
+                      ("long_term", "Long term and maintenance (3 months and beyond)")]
+        for kind, title in [("treatment", "Treatment options for this visit")] + plan_kinds:
             if sugg.get(kind):
                 st.markdown(f"**{title}**\n\n" + "\n".join(f"- {esc(x)}" for x in sugg[kind]))
                 st.button(f"Add to '{labels[targets[kind]]}'", key=f"{prefix}::ai_add_{kind}", on_click=_add_to_box,
                           args=(f"{prefix}::{targets[kind]}", "\n".join(f"- {x}" for x in sugg[kind]), note_id))
+        if sum(bool(sugg.get(k)) for k, _t in plan_kinds) > 1:
+            st.button("Add the whole patient plan (short, medium and long term)", key=f"{prefix}::ai_add_plan", type="primary",
+                      on_click=_add_plan, args=(prefix, targets, {k: sugg.get(k) for k, _t in plan_kinds}, note_id))
         if sugg.get("exercises"):
             lines = exercise_lines(sugg["exercises"])
             st.markdown("**Exercises**\n\n" + "\n".join(f"- **{esc(e['name'])}**" + (f": {esc(e['dose'])}" if e.get("dose") else "")

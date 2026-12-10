@@ -143,17 +143,21 @@ def test_ai_needs_an_assessment_and_sends_no_identifiers():
     assert not cn.can_suggest("general", {"text": "x"})
     prompt = cn.ai_suggestion_prompt("follow_up", {"a": "Mechanical LBP", "s": "Sitting worse"}, "On warfarin", 47)
     assert "Assessment: Mechanical LBP" in prompt and "Age: 47 years" in prompt and "On warfarin" in prompt
+    assert '"short_term"' in prompt and '"long_term"' in prompt and "maintenance" in prompt and "number and frequency" in prompt
     assert cn.age_years("1979-12-10", TODAY) == 46 and cn.age_years("1979-12-09", TODAY) == 47 and cn.age_years("", TODAY) is None
 
 
 def test_ai_reply_checked():
     reply = """```json
-{"treatment": ["STM lumbar paraspinals", 5, ""], "management": ["Stay active"], "exercises": [{"name": "Cat-camel", "dose": "2 x 10", "cue": "Slow"},
+{"treatment": ["STM lumbar paraspinals", 5, ""], "short_term": ["Stay active; 2 treatments, weekly"],
+ "long_term": ["Maintenance treatment every 6 to 8 weeks"], "management": ["old key, ignored"], "exercises": [{"name": "Cat-camel", "dose": "2 x 10", "cue": "Slow"},
  {"name": ""}, "junk"], "cautions": ["Check anticoagulation before HVT"], "referral": "If saddle anaesthesia", "extra": "ignored"}
 ```"""
     out = cn.parse_suggestions(reply)
     assert out["treatment"] == ["STM lumbar paraspinals"] and out["exercises"] == [{"name": "Cat-camel", "dose": "2 x 10", "cue": "Slow"}]
-    assert "extra" not in out and out["referral"] == "If saddle anaesthesia"
+    assert "extra" not in out and "management" not in out and out["referral"] == "If saddle anaesthesia"
+    assert out["short_term"] == ["Stay active; 2 treatments, weekly"] and out["medium_term"] == []
+    assert out["long_term"] == ["Maintenance treatment every 6 to 8 weeks"]
     assert cn.exercise_lines(out["exercises"]) == "- Cat-camel: 2 x 10 (Slow)"
     for bad in ("not json", "[]", '{"treatment": []}'):
         try:
@@ -167,6 +171,25 @@ def test_export_says_when_ai_was_used():
     html = cn.build_record_html("T", {}, {}, [signed_note(ai_assisted=True)], "J", datetime.datetime(2026, 12, 9))
     assert "AI suggestions were used" in html
     assert "AI suggestions" not in cn.build_record_html("T", {}, {}, [signed_note()], "J", datetime.datetime(2026, 12, 9))
+
+
+def test_care_plan_has_patient_boxes_only():
+    n = signed_note(fields={"s": "private history", "a": "Mechanical LBP", "advice": "Walk daily", "short": "Ease back into sitting",
+                            "long": "Return to running"}, author="John Evans, Osteopath (GOsC 6171)")
+    plan = cn.care_plan_from_note(n)
+    assert plan == {"advice": "Walk daily", "short": "Ease back into sitting", "long": "Return to running",
+                    "consultation_date": "2026-12-08", "clinician": "John Evans, Osteopath (GOsC 6171)"}
+    assert cn.care_plan_from_note(signed_note(fields={"s": "x", "a": "y"})) == {}
+    for t in ("initial", "follow_up"):
+        keys = [k for k, *_ in cn.TEMPLATES[t]["fields"]]
+        assert all(k in keys for k, _ in cn.PATIENT_SECTIONS)
+        assert set(cn.AI_TARGETS[t].values()) <= set(keys)
+
+
+def test_plan_ready_message_has_no_health_details():
+    import reminders
+    msg = reminders.build_sms("careplan")
+    assert len(msg) <= 160 and "http" not in msg
 
 
 if __name__ == "__main__":
