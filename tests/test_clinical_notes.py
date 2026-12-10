@@ -169,6 +169,25 @@ def test_export_says_when_ai_was_used():
     assert "AI suggestions" not in cn.build_record_html("T", {}, {}, [signed_note()], "J", datetime.datetime(2026, 12, 9))
 
 
+def test_care_plan_has_patient_boxes_only():
+    n = signed_note(fields={"s": "private history", "a": "Mechanical LBP", "advice": "Walk daily", "short": "Ease back into sitting",
+                            "long": "Return to running"}, author="John Evans, Osteopath (GOsC 6171)")
+    plan = cn.care_plan_from_note(n)
+    assert plan == {"advice": "Walk daily", "short": "Ease back into sitting", "long": "Return to running",
+                    "consultation_date": "2026-12-08", "clinician": "John Evans, Osteopath (GOsC 6171)"}
+    assert cn.care_plan_from_note(signed_note(fields={"s": "x", "a": "y"})) == {}
+    for t in ("initial", "follow_up"):
+        keys = [k for k, *_ in cn.TEMPLATES[t]["fields"]]
+        assert all(k in keys for k, _ in cn.PATIENT_SECTIONS)
+        assert set(cn.AI_TARGETS[t].values()) <= set(keys)
+
+
+def test_plan_ready_message_has_no_health_details():
+    import reminders
+    msg = reminders.build_sms("careplan")
+    assert len(msg) <= 160 and "http" not in msg
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for t in tests:

@@ -79,7 +79,7 @@ def due(profile: dict, today: datetime.date, channel: str = "email") -> list:
 
 
 def build_email(kind: str, profile: dict):
-    """The email for one reminder ("exercise", "retest" or "results"), or the one-off portal invitation ("invite"). Plain text only."""
+    """The email for one reminder ("exercise", "retest", "results" or "careplan"), or the one-off portal invitation ("invite"). Plain text only."""
     first = (str(profile.get("name") or "").split() or [""])[0].title()
     hello = f"Hello {first}," if first else "Hello,"
     sign_in = f"Sign in to your patient portal at {WEBSITE} (\"Patient login\", at the bottom of any page) with your email address."
@@ -99,6 +99,10 @@ def build_email(kind: str, profile: dict):
                  "Anything else we add for you, such as exercises or results, will appear there too.",
                  f"If you have any questions, call us on {PHONE}."]
         return mailer.build(profile["email"], subject, lines, html=False)
+    elif kind == "careplan":
+        subject = "Your plan from Chudleigh Health Hub"
+        lines = [hello, "Your clinician has added your plan and advice from your recent visit to your patient portal.", sign_in,
+                 f"If anything isn't clear, or your symptoms change, call us on {PHONE}."]
     elif kind == "results":
         subject = "New results in your Chudleigh Health Hub portal"
         lines = [hello, "New results from your recent visit are ready in your patient portal.", sign_in,
@@ -112,6 +116,7 @@ SMS_TEXTS = {   # each must fit in one text (160 characters) and has no link and
     "exercise": "Chudleigh Health Hub: time for your exercises. Your programme is in your patient portal at chudleighhealth.com. Turn off texts in Message settings.",
     "retest": f"Chudleigh Health Hub: your re-test is now due. Please call {PHONE.replace(' ', '')} or book at chudleighhealth.com. Turn off texts in your portal.",
     "results": "Chudleigh Health Hub: new results are ready in your patient portal at chudleighhealth.com. Turn off texts in your portal's Message settings.",
+    "careplan": "Chudleigh Health Hub: your clinician has added your plan to your patient portal at chudleighhealth.com. Turn off texts in Message settings.",
 }
 
 

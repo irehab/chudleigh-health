@@ -2037,6 +2037,26 @@ def send_portal_invite(target_id: str, profile: dict):
         fail("The record was saved, but the invitation email couldn't be sent. Please try again.", "Sending a portal invitation failed")
 
 
+def notify_care_plan_ready(key: str, profile: dict) -> str:
+    """Tell a patient their clinician has added their plan to the portal (no health details), by their chosen email and/or text,
+    only if they agreed to care messages. Returns what happened, for the clinician."""
+    sent = []
+    for channel in reminders.channels(profile):
+        if reminders.can_reach(profile, channel) and (mailer.email_on() if channel == "email" else sms.sms_on()):
+            try:
+                reminders.send_one("careplan", profile, channel)
+                audit("reminder_sent", key, kind="careplan", channel=channel)
+                sent.append("email" if channel == "email" else "text")
+            except Exception:
+                log.exception("Sending the care plan message by %s failed", channel)
+    if sent:
+        return f"Sent by {' and '.join(sent)}."
+    if not profile.get("care_messages_ok"):
+        return ("Nothing was sent: this patient hasn't agreed to care messages. They can still see the plan when they sign in. "
+                "Change their consent under 'Patient portal for any patient' if they agree.")
+    return "Nothing was sent: no email or text service is available right now, or their contact details are missing."
+
+
 def _as_date(value):
     """An ISO date string as a date, or None."""
     try:
@@ -4076,7 +4096,8 @@ if app_mode == "Clinician Dashboard" and clinician_gate():
                 clinical_notes.render_clinician(db, REPORTS, _staff or NOTES_DEFAULT_AUTHOR, fail, audit, _notes_pick_patient,
                                                 allowed=clinical_notes.can_see_notes(_staff, NOTES_USERS),
                                                 ai=(lambda prompt, json_mode=False: generate(prompt, json_mode=json_mode)) if _notes_ai else None,
-                                                ai_label=AI_PROVIDERS.get(current_provider(), ""), ai_off_reason=_notes_ai_off)
+                                                ai_label=AI_PROVIDERS.get(current_provider(), ""), ai_off_reason=_notes_ai_off,
+                                                invite=send_portal_invite, notify=notify_care_plan_ready)
             except Exception:  # a problem in the notes panel must never stop the rest of the dashboard loading
                 fail("The clinical notes couldn't load. The rest of the dashboard is unaffected.", "Clinical notes panel failed")
         else:
@@ -5077,6 +5098,7 @@ elif app_mode == "Secure Patient Mobile Portal":
                 daily_plan.render_patient(db, REPORTS, lookup_key, client_data, fail, audit, CLINIC_PHONE)
             except Exception:  # a problem in the daily plan must never stop the rest of the portal loading
                 fail("Your daily plan couldn't be shown just now. Please try again later.", "Daily plan portal section failed")
+            clinical_notes.render_patient(db, REPORTS, lookup_key, fail)
             render_portal_exercises(lookup_key, client_data)
             render_portal_retest(client_data)
             render_force_plate_progress(lookup_key, client_data)
@@ -5126,6 +5148,7 @@ elif app_mode == "Secure Patient Mobile Portal":
                 use_container_width=True,
             )
 
+            clinical_notes.render_patient(db, REPORTS, lookup_key, fail)
             render_portal_exercises(lookup_key, client_data)
             render_portal_retest(client_data)
             render_force_plate_progress(lookup_key, client_data)
