@@ -18,7 +18,7 @@ What it does
     (short-, medium- and long-term plan, and advice and exercises), shown in their patient portal as "Your plan from your
     clinician". From the same screen the clinician can email the patient their portal login, or tell them their plan is ready.
   - AI suggestions (clinician only, optional): once a note has an assessment, the clinician can ask the app's AI service for
-    treatment suggestions, a short-, medium- and long-term patient plan (with suggested numbers of treatments, and maintenance in
+    the most likely diagnosis when no clinical impression is recorded, treatment suggestions, a short-, medium- and long-term patient plan (with suggested numbers of treatments, and maintenance in
     the long term) and exercises. Only the clinical boxes, the alerts and the patient's age in years are sent:
     never their name, date of birth or contact details. Nothing goes into the note unless the clinician adds it, and a note
     that used a suggestion says so in the export. The exercise list is written so it can be built quickly in VALD's Program
@@ -76,7 +76,8 @@ TEMPLATES = {
             ("social", "Family, social and occupational history", 90, "Work, activity, sport, sleep, stress"),
             ("red_flags", "Red flags / screening", 90, "What was asked and the answers"),
             ("exam", "Examination findings", 140, "Observation, active/passive movement, palpation, neuro, special tests"),
-            ("assessment", "Assessment / working diagnosis", 90, "Including differentials"),
+            ("impression", "Clinical impression (diagnosis)", 68, "Your working diagnosis. Leave it empty and the AI will suggest the most likely"),
+            ("assessment", "Assessment / clinical reasoning", 90, "Differentials, contributing factors, irritability, stage"),
             ("treatment", "Treatment given", 90, "Techniques and areas"),
             ("advice", "Advice and exercises", 90, "Written for the patient: shown in their app if you share this note"),
             ("short", "Patient plan: short term (next 1–2 weeks)", 68, "Written for the patient: shown in their app if you share this note"),
@@ -91,7 +92,8 @@ TEMPLATES = {
         "fields": [
             ("s", "Subjective", 100, "Response to last treatment, changes, new symptoms"),
             ("o", "Objective", 100, "Findings today"),
-            ("a", "Assessment", 80, ""),
+            ("impression", "Clinical impression (diagnosis)", 68, "Your working diagnosis. Leave it empty and the AI will suggest the most likely"),
+            ("a", "Assessment / progress", 80, "How it is responding, and any change in your thinking"),
             ("p", "Plan and treatment given", 100, ""),
             ("advice", "Advice and exercises", 80, "Written for the patient: shown in their app if you share this note"),
             ("short", "Patient plan: short term (next 1–2 weeks)", 68, "Written for the patient: shown in their app if you share this note"),
@@ -111,12 +113,16 @@ TEMPLATES = {
 PATIENT_SECTIONS = [("short", "Next 1–2 weeks"), ("medium", "Next 4–6 weeks"), ("long", "3 months and beyond"),
                     ("advice", "Advice and exercises")]
 
+SEX_CHOICES = ["", "Female", "Male", "Intersex", "Prefer not to say"]
+
 DETAIL_FIELDS = [
     ("dob", "Date of birth"),
     ("address", "Address"),
     ("gp", "GP and surgery"),
     ("emergency", "Emergency contact"),
+    ("sex", "Sex"),
     ("occupation", "Occupation"),
+    ("activity", "Activity, sport and goals"),
     ("alerts", "Alerts (shown at the top of every note)"),
 ]
 
@@ -253,18 +259,36 @@ def clean_details(raw: dict) -> dict:
         if key == "dob":
             d = as_date((raw or {}).get("dob"))
             out["dob"] = d.isoformat() if d else ""
+        elif key == "sex":
+            out["sex"] = (raw or {}).get("sex") if (raw or {}).get("sex") in SEX_CHOICES else ""
         else:
             out[key] = clean_note((raw or {}).get(key), limit=DETAIL_MAX)
     return out
 
 
-ASSESSMENT_FIELD = {"initial": "assessment", "follow_up": "a"}
+IMPRESSION_FIELD = "impression"
+PATIENT_KEYS = {k for k, _t in PATIENT_SECTIONS}
 AI_LIST_MAX, AI_ITEM_MAX = 8, 300
 
 
 def can_suggest(template: str, fields: dict) -> bool:
-    """AI suggestions need an assessment or working diagnosis first."""
-    return bool((fields or {}).get(ASSESSMENT_FIELD.get(template, "")))
+    """AI suggestions need some clinical detail: the impression, or enough history and findings to suggest one."""
+    if template not in ("initial", "follow_up"):
+        return False
+    return any(v for k, v in (fields or {}).items() if k not in PATIENT_KEYS)
+
+
+def previous_visits(notes: list, exclude_id: str = "", limit: int = 3) -> list:
+    """The last few signed notes, newest first, as short summaries for the AI: date, impression, assessment and plan."""
+    out = []
+    for n in sort_notes([x for x in notes if x.get("status") == "signed" and x.get("id") != exclude_id])[:limit]:
+        f = n.get("fields") or {}
+        bits = [f"{label}: {f[k]}" for k, label in (("impression", "Impression"), ("assessment", "Assessment"), ("a", "Assessment"),
+                                                     ("pc", "Presenting complaint"), ("s", "Subjective"), ("p", "Plan and treatment"),
+                                                     ("treatment", "Treatment"), ("plan", "Clinical plan")) if f.get(k)]
+        if bits:
+            out.append(f"{n.get('consultation_date')}: " + " | ".join(b[:400] for b in bits))
+    return out
 
 
 def age_years(dob, today: datetime.date):
@@ -274,17 +298,41 @@ def age_years(dob, today: datetime.date):
     return today.year - d.year - ((today.month, today.day) < (d.month, d.day))
 
 
-def ai_suggestion_prompt(template: str, fields: dict, alerts: str = "", age=None) -> str:
-    """The request sent to the AI: the note's clinical boxes only. No name, date of birth or contact details."""
+def ai_suggestion_prompt(template: str, fields: dict, alerts: str = "", age=None, sex: str = "", occupation: str = "",
+                         activity: str = "", history: list = None) -> str:
+    """The request sent to the AI: the note's clinical boxes and non-identifying context (age in years, sex, occupation, activity,
+    alerts, earlier visits). Never the patient's name, date of birth, address or contact details."""
     labels = {k: lab for k, lab, _h, _p in TEMPLATES[template]["fields"]}
-    boxes = "\n".join(f"{labels.get(k, k)}: {v}" for k, v in (fields or {}).items())
+    fields = fields or {}
+    boxes = "\n".join(f"{labels.get(k, k)}: {v}" for k, v in fields.items() if k != IMPRESSION_FIELD)
     context = []
     if age is not None:
         context.append(f"Age: {age} years")
+    if sex and sex != "Prefer not to say":
+        context.append(f"Sex: {sex}")
+    if occupation:
+        context.append(f"Occupation: {occupation}")
+    if activity:
+        context.append(f"Activity, sport and goals: {activity}")
     if alerts:
         context.append(f"Clinical alerts: {alerts}")
+    earlier = "\n".join(f"- {h}" for h in (history or []))
+    impression = fields.get(IMPRESSION_FIELD, "")
+    if impression:
+        dx = (f"The clinician's clinical impression (diagnosis) is: {impression}\nBuild everything on this impression. If the rest of the note "
+              "points strongly elsewhere, say so in \"impression.comment\", but do not replace it.")
+    else:
+        dx = ("The clinician has not recorded a clinical impression. From everything in the note, suggest the most likely diagnosis, "
+              "2 to 4 differentials and the key findings for and against, and build the plan on the most likely one as a provisional "
+              "impression for the clinician to confirm.")
     return f"""You are assisting a registered osteopath in a UK private musculoskeletal clinic. The clinician has written the note below
-and wants suggestions they will review, edit and take responsibility for. Suggest options; do not make a diagnosis of your own.
+and wants suggestions they will review, edit and take responsibility for.
+
+{dx}
+
+Use all the detail given: age, sex, occupation, activity and goals, alerts, history, examination findings and any earlier visits
+(how the problem has responded so far). Tailor everything to this person: the more detail there is, the more specific you should be.
+List in "to_improve" the missing details that would most change or sharpen your suggestions (e.g. a specific test, sleep, aggravating load).
 
 Base suggestions on current UK guidance and evidence (for example NICE guidance where it applies) and on what is within an
 osteopath's scope of practice. Be specific and practical. Point out anything in the note that should be checked before treating
@@ -304,14 +352,23 @@ Base treatment numbers on the presentation, its stage and the evidence; give a r
 Exercises: name each one as it is commonly called (so it can be found in an exercise library such as VALD's Program Builder),
 with a starting dose and one coaching cue. Keep to 3 to 6 exercises suited to the presentation and stage.
 
-{chr(10).join(context)}
-{boxes}
+Patient:
+{chr(10).join(context) or "No age, sex or other details recorded."}
+
+Earlier visits (newest first):
+{earlier or "None recorded."}
+
+This visit:
+{boxes or "Nothing else written."}
 
 Reply with JSON only, in this form:
-{{"treatment": ["manual therapy options for this visit"],
+{{"impression": {{"from_clinician": {"true" if impression else "false"}, "most_likely": "the diagnosis the plan is built on",
+   "differentials": ["..."], "reasoning": "key findings for and against, in one or two sentences", "comment": "only if the note points elsewhere"}},
+ "treatment": ["manual therapy options for this visit"],
  "short_term": ["..."], "medium_term": ["..."], "long_term": ["..."],
  "exercises": [{{"name": "...", "dose": "e.g. 2 x 10, daily", "cue": "..."}}],
- "cautions": ["things to check or rule out"], "referral": "when to refer onward, or empty"}}"""
+ "cautions": ["things to check or rule out"], "referral": "when to refer onward, or empty",
+ "to_improve": ["details that would sharpen these suggestions"]}}"""
 
 
 def parse_suggestions(text: str) -> dict:
@@ -334,8 +391,17 @@ def parse_suggestions(text: str) -> dict:
     for e in (data.get("exercises") or [])[:AI_LIST_MAX] if isinstance(data.get("exercises"), list) else []:
         if isinstance(e, dict) and clean_note(e.get("name"), limit=120, single_line=True):
             exercises.append({k: clean_note(e.get(k), limit=lim, single_line=True) for k, lim in (("name", 120), ("dose", 80), ("cue", 200))})
-    out = {"treatment": items("treatment"), "short_term": items("short_term"), "medium_term": items("medium_term"),
-           "long_term": items("long_term"), "exercises": exercises, "cautions": items("cautions"),
+    imp = data.get("impression") if isinstance(data.get("impression"), dict) else {}
+    impression = {}
+    if clean_note(imp.get("most_likely"), limit=AI_ITEM_MAX, single_line=True) if isinstance(imp.get("most_likely"), str) else "":
+        impression = {"from_clinician": imp.get("from_clinician") is True,
+                      "most_likely": clean_note(imp.get("most_likely"), limit=AI_ITEM_MAX, single_line=True),
+                      "differentials": [clean_note(x, limit=200, single_line=True) for x in (imp.get("differentials") or [])[:5]
+                                        if isinstance(x, str) and x.strip()] if isinstance(imp.get("differentials"), list) else [],
+                      "reasoning": clean_note(imp.get("reasoning"), limit=600, single_line=True) if isinstance(imp.get("reasoning"), str) else "",
+                      "comment": clean_note(imp.get("comment"), limit=400, single_line=True) if isinstance(imp.get("comment"), str) else ""}
+    out = {"impression": impression, "treatment": items("treatment"), "short_term": items("short_term"), "medium_term": items("medium_term"),
+           "long_term": items("long_term"), "exercises": exercises, "cautions": items("cautions"), "to_improve": items("to_improve"),
            "referral": clean_note(data.get("referral"), limit=AI_ITEM_MAX, single_line=True) if isinstance(data.get("referral"), str) else ""}
     if not any(out.values()):
         raise ValueError("The AI didn't suggest anything for this note. Add more detail and try again.")
@@ -560,7 +626,8 @@ def render_clinician(db, reports: str, who: str, fail, audit, pick_patient, allo
             st.session_state.pop(f"cn_just_shared::{key}", None)
     t_notes, t_new, t_details, t_export = st.tabs(["Notes", "New note", "Patient details", "Export"])
 
-    ctx = {"ai": ai, "ai_label": ai_label, "ai_off": ai_off_reason, "shared": shared, "profile": profile, "invite": invite, "notify": notify, "alerts": details.get("alerts") or "", "age": age_years(details.get("dob"), today)}
+    ctx = {"ai": ai, "ai_label": ai_label, "ai_off": ai_off_reason, "shared": shared, "profile": profile, "invite": invite, "notify": notify, "alerts": details.get("alerts") or "", "age": age_years(details.get("dob"), today),
+           "sex": details.get("sex") or "", "occupation": details.get("occupation") or "", "activity": details.get("activity") or "", "notes": notes}
     with t_notes:
         _render_notes(db, reports, key, notes, who, fail, audit, ctx)
     with t_new:
@@ -894,12 +961,19 @@ def _ai_section(key, note_id, prefix, template, fields, ctx, fail, audit):
             return
         ready = can_suggest(template, fields)
         if not ready:
-            label = dict((k, lab) for k, lab, _h, _p in TEMPLATES[template]["fields"])[ASSESSMENT_FIELD[template]]
-            st.caption(f"Fill in '{label}' and tap outside the box, then press the button.")
+            st.caption("Write the history and findings (and your clinical impression if you have one), tap outside the box, then press the button.")
+        elif not fields.get(IMPRESSION_FIELD):
+            st.caption("No clinical impression yet: the AI will suggest the most likely diagnosis and build the plan on it, for you to confirm.")
+        missing = [lab for k, lab in (("age", "date of birth"), ("sex", "sex"), ("occupation", "occupation"), ("activity", "activity and goals"))
+                   if not ctx.get(k) and ctx.get(k) != 0]
+        if missing:
+            st.caption("Better plans come from more detail: add " + ", ".join(missing) + " under 'Patient details'.")
         if st.button("✨ Suggest treatment, plan and exercises", key=f"{prefix}::ai", disabled=not ready):
             with st.spinner("Asking the AI…"):
                 try:
-                    reply = ai(ai_suggestion_prompt(template, fields, ctx.get("alerts", ""), ctx.get("age")), json_mode=True)
+                    reply = ai(ai_suggestion_prompt(template, fields, ctx.get("alerts", ""), ctx.get("age"), ctx.get("sex", ""),
+                                                    ctx.get("occupation", ""), ctx.get("activity", ""),
+                                                    previous_visits(ctx.get("notes") or [], note_id)), json_mode=True)
                     st.session_state[held] = parse_suggestions(reply)
                     audit("clinical_note_ai_suggest", key, note=note_id)
                 except ValueError as e:
@@ -908,10 +982,25 @@ def _ai_section(key, note_id, prefix, template, fields, ctx, fail, audit):
                     fail("The AI couldn't make suggestions just now. Please try again.", "Clinical note AI suggestion failed", ai=True)
         sugg = st.session_state.get(held)
         if not sugg:
-            st.caption("Only the note's clinical boxes, any alerts and the patient's age are sent: never their name, date of birth or contact details.")
+            st.caption("Sent: this note, earlier visits, alerts, age, sex, occupation and activity. Never the patient's name, date of birth, "
+                       "address or contact details.")
             return
         labels = {k: lab for k, lab, _h, _p in TEMPLATES[template]["fields"]}
         targets = AI_TARGETS[template]
+        imp = sugg.get("impression") or {}
+        if imp:
+            if imp.get("from_clinician"):
+                st.markdown(f"**Built on your clinical impression:** {esc(imp['most_likely'])}")
+                if imp.get("comment"):
+                    st.info(f"**Worth considering:** {imp['comment']}")
+            else:
+                st.markdown(f"**Suggested most likely diagnosis:** {esc(imp['most_likely'])}")
+                st.button("Add to 'Clinical impression'", key=f"{prefix}::ai_add_imp", on_click=_add_to_box,
+                          args=(f"{prefix}::{IMPRESSION_FIELD}", f"{imp['most_likely']} (provisional)", note_id))
+            if imp.get("differentials"):
+                st.markdown("**Differentials:** " + "; ".join(esc(d) for d in imp["differentials"]))
+            if imp.get("reasoning"):
+                st.caption(imp["reasoning"])
         if sugg.get("cautions"):
             st.warning("**Check first**\n\n" + "\n".join(f"- {c}" for c in sugg["cautions"]))
         plan_kinds = [("short_term", "Short term (next 1–2 weeks)"), ("medium_term", "Medium term (next 4–6 weeks)"),
@@ -935,6 +1024,8 @@ def _ai_section(key, note_id, prefix, template, fields, ctx, fail, audit):
             st.code(lines, language=None)
         if sugg.get("referral"):
             st.info(f"**Referral:** {sugg['referral']}")
+        if sugg.get("to_improve"):
+            st.caption("**To sharpen these suggestions, add:** " + "; ".join(sugg["to_improve"]))
         st.caption(f"Suggestions from {ctx.get('ai_label') or 'the AI service'}. Check them against your own assessment: you're responsible "
                    "for what goes in the note. Nothing is added unless you press Add, and the note will say AI suggestions were used.")
 
@@ -1013,7 +1104,11 @@ def _render_details(db, reports, key, profile, details, who, fail, audit, today)
         for k, label in DETAIL_FIELDS:
             if k == "dob":
                 continue
-            raw[k] = st.text_area(label, value=details.get(k) or "", max_chars=DETAIL_MAX, height=68 if k in ("address", "alerts") else 40)
+            if k == "sex":
+                raw[k] = st.selectbox(label, SEX_CHOICES, index=SEX_CHOICES.index(details.get("sex")) if details.get("sex") in SEX_CHOICES else 0,
+                                      format_func=lambda x: x or "Not recorded")
+                continue
+            raw[k] = st.text_area(label, value=details.get(k) or "", max_chars=DETAIL_MAX, height=68 if k in ("address", "alerts", "activity") else 40)
         saved = st.form_submit_button("💾 Save details", type="primary", use_container_width=True)
     if not saved:
         return

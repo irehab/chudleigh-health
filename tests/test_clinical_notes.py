@@ -73,7 +73,8 @@ def test_children_kept_until_25():
 
 
 def test_details_cleaned():
-    out = cn.clean_details({"dob": D(1980, 3, 2), "address": " 1 Fore St\r\nChudleigh ", "gp": "x" * 900, "junk": "y"})
+    out = cn.clean_details({"dob": D(1980, 3, 2), "address": " 1 Fore St\r\nChudleigh ", "gp": "x" * 900, "junk": "y", "sex": "Female"})
+    assert out["sex"] == "Female" and cn.clean_details({"sex": "nonsense"})["sex"] == ""
     assert out["dob"] == "1980-03-02" and out["address"] == "1 Fore St\nChudleigh" and len(out["gp"]) == cn.DETAIL_MAX
     assert "junk" not in out
 
@@ -136,14 +137,26 @@ def test_note_state_spots_changes():
     assert a != cn.note_state("follow_up", D(2026, 12, 8), {"s": "x"}, True, "")
 
 
-def test_ai_needs_an_assessment_and_sends_no_identifiers():
-    assert not cn.can_suggest("follow_up", {"s": "better"})
-    assert cn.can_suggest("follow_up", {"a": "Mechanical LBP"})
-    assert cn.can_suggest("initial", {"assessment": "Facet irritation"})
+def test_ai_needs_clinical_detail_and_sends_no_identifiers():
+    assert cn.can_suggest("follow_up", {"s": "better"})
+    assert cn.can_suggest("initial", {"impression": "Facet irritation"})
+    assert not cn.can_suggest("follow_up", {"short": "only a patient plan"})
+    assert not cn.can_suggest("follow_up", {})
     assert not cn.can_suggest("general", {"text": "x"})
-    prompt = cn.ai_suggestion_prompt("follow_up", {"a": "Mechanical LBP", "s": "Sitting worse"}, "On warfarin", 47)
-    assert "Assessment: Mechanical LBP" in prompt and "Age: 47 years" in prompt and "On warfarin" in prompt
-    assert '"short_term"' in prompt and '"long_term"' in prompt and "maintenance" in prompt and "number and frequency" in prompt
+    history = cn.previous_visits([
+        {"id": "a", "status": "signed", "consultation_date": "2026-11-01", "fields": {"impression": "Mechanical LBP", "plan": "Weekly x2"}},
+        {"id": "b", "status": "draft", "consultation_date": "2026-11-20", "fields": {"impression": "draft only"}},
+        {"id": "c", "status": "signed", "consultation_date": "2026-12-01", "fields": {"a": "50% better"}},
+    ], exclude_id="c")
+    assert history == ["2026-11-01: Impression: Mechanical LBP | Clinical plan: Weekly x2"]
+    prompt = cn.ai_suggestion_prompt("follow_up", {"impression": "Mechanical LBP", "s": "Sitting worse"}, "On warfarin", 47, "Female",
+                                     "Office worker", "Runs 10 km weekly", history)
+    for bit in ("Mechanical LBP", "Age: 47 years", "Sex: Female", "Office worker", "Runs 10 km", "On warfarin", "2026-11-01",
+                '"short_term"', '"long_term"', "maintenance", "number and frequency", '"to_improve"', '"from_clinician": true'):
+        assert bit in prompt, bit
+    assert "has not recorded a clinical impression" not in prompt
+    none = cn.ai_suggestion_prompt("initial", {"pc": "Neck pain"}, sex="Prefer not to say")
+    assert "has not recorded a clinical impression" in none and "Sex:" not in none and '"from_clinician": false' in none
     assert cn.age_years("1979-12-10", TODAY) == 46 and cn.age_years("1979-12-09", TODAY) == 47 and cn.age_years("", TODAY) is None
 
 
@@ -156,6 +169,11 @@ def test_ai_reply_checked():
     out = cn.parse_suggestions(reply)
     assert out["treatment"] == ["STM lumbar paraspinals"] and out["exercises"] == [{"name": "Cat-camel", "dose": "2 x 10", "cue": "Slow"}]
     assert "extra" not in out and "management" not in out and out["referral"] == "If saddle anaesthesia"
+    assert out["impression"] == {} and out["to_improve"] == []
+    out2 = cn.parse_suggestions('{"impression": {"from_clinician": false, "most_likely": "Cervical facet irritation", "differentials": ["Cervical radiculopathy", 3],'
+                                ' "reasoning": "Local pain, extension-rotation provocative"}, "treatment": ["STM"], "to_improve": ["Neuro screen"]}')
+    assert out2["impression"]["most_likely"] == "Cervical facet irritation" and out2["impression"]["from_clinician"] is False
+    assert out2["impression"]["differentials"] == ["Cervical radiculopathy"] and out2["to_improve"] == ["Neuro screen"]
     assert out["short_term"] == ["Stay active; 2 treatments, weekly"] and out["medium_term"] == []
     assert out["long_term"] == ["Maintenance treatment every 6 to 8 weeks"]
     assert cn.exercise_lines(out["exercises"]) == "- Cat-camel: 2 x 10 (Slow)"
