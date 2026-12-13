@@ -349,6 +349,10 @@ Patient plan: write the short-, medium- and long-term plan in plain language for
   maintenance treatment frequency where it is appropriate (e.g. "a maintenance treatment every 6 to 8 weeks"), or say when it isn't needed.
 Base treatment numbers on the presentation, its stage and the evidence; give a range rather than a fixed number.
 
+Treatment and home advice: one specific item per line (one technique and area; one piece of advice), so each can be ticked on its own.
+home_advice: practical self-management in plain language for the patient (activity changes, positions of ease, work set-up,
+heat or ice, sleep, pacing), 3 to 6 items.
+
 Exercises: name each one as it is commonly called (so it can be found in an exercise library such as VALD's Program Builder),
 with a starting dose and one coaching cue. Keep to 3 to 6 exercises suited to the presentation and stage.
 
@@ -364,8 +368,8 @@ This visit:
 Reply with JSON only, in this form:
 {{"impression": {{"from_clinician": {"true" if impression else "false"}, "most_likely": "the diagnosis the plan is built on",
    "differentials": ["..."], "reasoning": "key findings for and against, in one or two sentences", "comment": "only if the note points elsewhere"}},
- "treatment": ["manual therapy options for this visit"],
- "short_term": ["..."], "medium_term": ["..."], "long_term": ["..."],
+ "treatment": ["one manual therapy technique and area per item, for this visit"],
+ "home_advice": ["..."], "short_term": ["..."], "medium_term": ["..."], "long_term": ["..."],
  "exercises": [{{"name": "...", "dose": "e.g. 2 x 10, daily", "cue": "..."}}],
  "cautions": ["things to check or rule out"], "referral": "when to refer onward, or empty",
  "to_improve": ["details that would sharpen these suggestions"]}}"""
@@ -400,7 +404,7 @@ def parse_suggestions(text: str) -> dict:
                                         if isinstance(x, str) and x.strip()] if isinstance(imp.get("differentials"), list) else [],
                       "reasoning": clean_note(imp.get("reasoning"), limit=600, single_line=True) if isinstance(imp.get("reasoning"), str) else "",
                       "comment": clean_note(imp.get("comment"), limit=400, single_line=True) if isinstance(imp.get("comment"), str) else ""}
-    out = {"impression": impression, "treatment": items("treatment"), "short_term": items("short_term"), "medium_term": items("medium_term"),
+    out = {"impression": impression, "treatment": items("treatment"), "home_advice": items("home_advice"), "short_term": items("short_term"), "medium_term": items("medium_term"),
            "long_term": items("long_term"), "exercises": exercises, "cautions": items("cautions"), "to_improve": items("to_improve"),
            "referral": clean_note(data.get("referral"), limit=AI_ITEM_MAX, single_line=True) if isinstance(data.get("referral"), str) else ""}
     if not any(out.values()):
@@ -408,10 +412,28 @@ def parse_suggestions(text: str) -> dict:
     return out
 
 
+def merge_ticked(current: str, all_items: list, ticked: list, bullet: str = "- ", own: str = "", old_own: str = "") -> str:
+    """A box's text after ticking: lines the clinician wrote stay; suggestion lines are replaced by the ticked ones, in order;
+    the clinician's own extra entry (e.g. their own working diagnosis) goes last."""
+    suggested = {x.strip() for x in all_items} | {f"{bullet}{x}".strip() for x in all_items}
+    if old_own:
+        suggested.add(old_own.strip())
+    kept = [ln for ln in (current or "").split("\n") if ln.strip() not in suggested]
+    while kept and not kept[-1].strip():
+        kept.pop()
+    lines = kept + [f"{bullet}{x}" for x in ticked]
+    if own.strip():
+        lines.append(own.strip())
+    return "\n".join(lines)[:FIELD_MAX]
+
+
+def exercise_item(e: dict) -> str:
+    return e["name"] + (f": {e['dose']}" if e.get("dose") else "") + (f" ({e['cue']})" if e.get("cue") else "")
+
+
 def exercise_lines(exercises: list) -> str:
     """The exercise list as plain lines, to paste into a note or build in VALD."""
-    return "\n".join(f"- {e['name']}" + (f": {e['dose']}" if e.get("dose") else "") + (f" ({e['cue']})" if e.get("cue") else "")
-                     for e in exercises)
+    return "\n".join(f"- {exercise_item(e)}" for e in exercises)
 
 
 def care_plan_from_note(note: dict) -> dict:
@@ -928,28 +950,28 @@ def render_patient(db, reports: str, key: str, fail):
 
 # Which box each kind of suggestion is added to
 AI_TARGETS = {
-    "initial": {"treatment": "treatment", "short_term": "short", "medium_term": "medium", "long_term": "long", "exercises": "advice"},
-    "follow_up": {"treatment": "p", "short_term": "short", "medium_term": "medium", "long_term": "long", "exercises": "advice"},
+    "initial": {"impression": IMPRESSION_FIELD, "treatment": "treatment", "home_advice": "advice", "short_term": "short",
+                "medium_term": "medium", "long_term": "long", "exercises": "advice"},
+    "follow_up": {"impression": IMPRESSION_FIELD, "treatment": "p", "home_advice": "advice", "short_term": "short",
+                  "medium_term": "medium", "long_term": "long", "exercises": "advice"},
 }
 
 
-def _add_to_box(widget_key: str, text: str, note_id: str):
-    """Button callback: add a suggestion to the end of a box (runs before the page redraws, so the box shows it)."""
+def _sync_ticks(box_key: str, items: list, tick_keys: list, note_id: str, bullet: str = "- ", own_key: str = ""):
+    """Tick-box callback: rebuild a note box from the ticked suggestions (runs before the page redraws, so the box shows it)."""
     st = _st()
-    current = (st.session_state.get(widget_key) or "").rstrip()
-    st.session_state[widget_key] = (current + "\n" + text if current else text)[:FIELD_MAX]
+    ticked = [x for x, k in zip(items, tick_keys) if st.session_state.get(k)]
+    own = st.session_state.get(own_key, "") if own_key else ""
+    old_own = st.session_state.get(f"{own_key}::prev", "") if own_key else ""
+    st.session_state[box_key] = merge_ticked(st.session_state.get(box_key, ""), items, ticked, bullet, own, old_own)
+    if own_key:
+        st.session_state[f"{own_key}::prev"] = own
     st.session_state[f"cn_ai_used::{note_id}"] = True
 
 
 def _flag(name: str):
     """Button callback: remember that the button was pressed (runs before the page redraws)."""
     _st().session_state[name] = True
-
-
-def _add_plan(prefix: str, targets: dict, plan: dict, note_id: str):
-    for kind, points in plan.items():
-        if points:
-            _add_to_box(f"{prefix}::{targets[kind]}", "\n".join(f"- {x}" for x in points), note_id)
 
 
 def _ai_section(key, note_id, prefix, template, fields, ctx, fail, audit):
@@ -984,7 +1006,7 @@ def _ai_section(key, note_id, prefix, template, fields, ctx, fail, audit):
                         reply = ai(ai_suggestion_prompt(template, fields, ctx.get("alerts", ""), ctx.get("age"), ctx.get("sex", ""),
                                                         ctx.get("occupation", ""), ctx.get("activity", ""),
                                                         previous_visits(ctx.get("notes") or [], note_id)), json_mode=True)
-                        st.session_state[held] = parse_suggestions(reply)
+                        st.session_state[held] = {**parse_suggestions(reply), "v": secrets.token_hex(3)}
                         audit("clinical_note_ai_suggest", key, note=note_id)
                         status.update(label="✓ Suggestions ready below", state="complete")
                     except ValueError as e:
@@ -1001,47 +1023,53 @@ def _ai_section(key, note_id, prefix, template, fields, ctx, fail, audit):
             return
         labels = {k: lab for k, lab, _h, _p in TEMPLATES[template]["fields"]}
         targets = AI_TARGETS[template]
+        v = sugg.get("v", "0")
+
+        def ticks(kind: str, items: list, item_labels: list = None, bullet: str = "- ", own_key: str = ""):
+            """One tick box per suggestion; ticking puts it in the note box, unticking takes it out."""
+            box_key = f"{prefix}::{targets[kind]}"
+            keys = [f"{prefix}::tick::{v}::{kind}::{i}" for i in range(len(items))]
+            current = st.session_state.get(box_key, "")
+            for item, k, label in zip(items, keys, item_labels or items):
+                if k not in st.session_state:           # ticked already if it is in the box (e.g. after reopening the note)
+                    st.session_state[k] = any(ln.strip() in (item.strip(), f"{bullet}{item}".strip()) for ln in current.split("\n"))
+                st.checkbox(label, key=k, on_change=_sync_ticks, args=(box_key, items, keys, note_id, bullet, own_key))
+            return box_key, keys
+
         imp = sugg.get("impression") or {}
         if imp:
-            if imp.get("from_clinician"):
-                st.markdown(f"**Built on your clinical impression:** {esc(imp['most_likely'])}")
-                if imp.get("comment"):
-                    st.info(f"**Worth considering:** {imp['comment']}")
-            else:
-                st.markdown(f"**Suggested most likely diagnosis:** {esc(imp['most_likely'])}")
-                st.button("Add to 'Clinical impression'", key=f"{prefix}::ai_add_imp", on_click=_add_to_box,
-                          args=(f"{prefix}::{IMPRESSION_FIELD}", f"{imp['most_likely']} (provisional)", note_id))
-            if imp.get("differentials"):
-                st.markdown("**Differentials:** " + "; ".join(esc(d) for d in imp["differentials"]))
+            st.markdown("**Diagnosis: tick your working diagnosis** (more than one if you like). It goes into 'Clinical impression'.")
+            if imp.get("from_clinician") and imp.get("comment"):
+                st.info(f"**Worth considering:** {imp['comment']}")
+            dx = [imp["most_likely"]] + [d for d in imp.get("differentials") or [] if d != imp["most_likely"]]
+            dx_labels = [f"{imp['most_likely']} · " + ("your impression" if imp.get("from_clinician") else "most likely")] + dx[1:]
+            own_key = f"{prefix}::own_dx::{v}"
+            box_key, keys = ticks("impression", dx, dx_labels, bullet="", own_key=own_key)
+            st.text_input("Or write your own working diagnosis", key=own_key, placeholder="e.g. L5/S1 nerve root irritation, right",
+                          on_change=_sync_ticks, args=(box_key, dx, keys, note_id, "", own_key))
             if imp.get("reasoning"):
                 st.caption(imp["reasoning"])
         if sugg.get("cautions"):
             st.warning("**Check first**\n\n" + "\n".join(f"- {c}" for c in sugg["cautions"]))
-        plan_kinds = [("short_term", "Short term (next 1–2 weeks)"), ("medium_term", "Medium term (next 4–6 weeks)"),
-                      ("long_term", "Long term and maintenance (3 months and beyond)")]
-        for kind, title in [("treatment", "Treatment options for this visit")] + plan_kinds:
+        sections = [("treatment", "Treatment: tick what you did"), ("home_advice", "Home advice: tick what you gave"),
+                    ("short_term", "Short term (next 1–2 weeks)"), ("medium_term", "Medium term (next 4–6 weeks)"),
+                    ("long_term", "Long term and maintenance (3 months and beyond)")]
+        for kind, title in sections:
             if sugg.get(kind):
-                st.markdown(f"**{title}**\n\n" + "\n".join(f"- {esc(x)}" for x in sugg[kind]))
-                st.button(f"Add to '{labels[targets[kind]]}'", key=f"{prefix}::ai_add_{kind}", on_click=_add_to_box,
-                          args=(f"{prefix}::{targets[kind]}", "\n".join(f"- {x}" for x in sugg[kind]), note_id))
-        if sum(bool(sugg.get(k)) for k, _t in plan_kinds) > 1:
-            st.button("Add the whole patient plan (short, medium and long term)", key=f"{prefix}::ai_add_plan", type="primary",
-                      on_click=_add_plan, args=(prefix, targets, {k: sugg.get(k) for k, _t in plan_kinds}, note_id))
+                st.markdown(f"**{title}** · goes into '{labels[targets[kind]]}'")
+                ticks(kind, sugg[kind])
         if sugg.get("exercises"):
-            lines = exercise_lines(sugg["exercises"])
-            st.markdown("**Exercises**\n\n" + "\n".join(f"- **{esc(e['name'])}**" + (f": {esc(e['dose'])}" if e.get("dose") else "")
-                                                         + (f" · {esc(e['cue'])}" if e.get("cue") else "") for e in sugg["exercises"]))
-            st.button(f"Add to '{labels[targets['exercises']]}'", key=f"{prefix}::ai_add_ex", on_click=_add_to_box,
-                      args=(f"{prefix}::{targets['exercises']}", lines, note_id))
+            st.markdown(f"**Exercises: tick what you gave** · goes into '{labels[targets['exercises']]}'")
+            ticks("exercises", [exercise_item(e) for e in sugg["exercises"]])
             st.caption("To give these in VALD: open Program Builder in VALD Hub, search each name, set the dose, assign it to the patient, "
                        "then paste the programme link into their portal record. Copy the list here:")
-            st.code(lines, language=None)
+            st.code(exercise_lines(sugg["exercises"]), language=None)
         if sugg.get("referral"):
             st.info(f"**Referral:** {sugg['referral']}")
         if sugg.get("to_improve"):
             st.caption("**To sharpen these suggestions, add:** " + "; ".join(sugg["to_improve"]))
         st.caption(f"Suggestions from {ctx.get('ai_label') or 'the AI service'}. Check them against your own assessment: you're responsible "
-                   "for what goes in the note. Nothing is added unless you press Add, and the note will say AI suggestions were used.")
+                   "for what goes in the note. Nothing is added unless you tick it, and the note will say AI suggestions were used.")
 
 
 def _discard(db, reports, key, note_id, notes, fail, audit, is_new):
