@@ -54,6 +54,7 @@ from helpers import clean_email, clean_note, clean_uk_mobile, esc, friendly_date
 NOTES = "clinical_notes"
 CLINICAL = "clinical"
 CARE_PLANS = "care_plans"   # what the patient sees: longevity_reports/{key}/care_plans/{note_id}
+INTAKE_DOC = "intake"       # the new patient intake: longevity_reports/{key}/clinical/intake (see intake.py)
 DETAILS_DOC = "details"
 FIELD_MAX = 6000            # characters in one box of a note
 DETAIL_MAX = 600
@@ -123,6 +124,9 @@ DETAIL_FIELDS = [
     ("sex", "Sex"),
     ("occupation", "Occupation"),
     ("activity", "Activity, sport and goals"),
+    ("conditions", "Medical conditions and past surgery"),
+    ("medication", "Medication"),
+    ("allergies", "Allergies"),
     ("alerts", "Alerts (shown at the top of every note)"),
 ]
 
@@ -299,7 +303,7 @@ def age_years(dob, today: datetime.date):
 
 
 def ai_suggestion_prompt(template: str, fields: dict, alerts: str = "", age=None, sex: str = "", occupation: str = "",
-                         activity: str = "", history: list = None) -> str:
+                         activity: str = "", history: list = None, conditions: str = "", medication: str = "", allergies: str = "") -> str:
     """The request sent to the AI: the note's clinical boxes and non-identifying context (age in years, sex, occupation, activity,
     alerts, earlier visits). Never the patient's name, date of birth, address or contact details."""
     labels = {k: lab for k, lab, _h, _p in TEMPLATES[template]["fields"]}
@@ -314,6 +318,12 @@ def ai_suggestion_prompt(template: str, fields: dict, alerts: str = "", age=None
         context.append(f"Occupation: {occupation}")
     if activity:
         context.append(f"Activity, sport and goals: {activity}")
+    if conditions:
+        context.append(f"Medical conditions and past surgery: {conditions}")
+    if medication:
+        context.append(f"Medication: {medication}")
+    if allergies:
+        context.append(f"Allergies: {allergies}")
     if alerts:
         context.append(f"Clinical alerts: {alerts}")
     earlier = "\n".join(f"- {h}" for h in (history or []))
@@ -518,6 +528,20 @@ def _touch_profile(db, reports: str, key: str, notes: list):
          "updated_at": firestore.SERVER_TIMESTAMP}, merge=True)
 
 
+def start_intake_note(db, reports: str, key: str, prefill: dict, who: str, today: datetime.date) -> str:
+    """An Initial consultation draft with the intake's answers filled in. If one started from an intake is still unsigned, that one
+    is used again (so saving the intake twice doesn't make two). Returns the note id."""
+    for n in load_notes(db, reports, key):
+        if n.get("from_intake") and n.get("status") != "signed":
+            return n["id"]
+    note_id = new_note_id()
+    state = note_state("initial", today, clean_fields("initial", prefill), False, "", False, True)
+    _write_note(db, reports, key, note_id, state, who, sign=False)
+    db.collection(reports).document(key).collection(NOTES).document(note_id).set({"from_intake": True}, merge=True)
+    _touch_profile(db, reports, key, [{**state, "status": "draft"}] + [n for n in load_notes(db, reports, key) if n.get("id") != note_id])
+    return note_id
+
+
 def load_shared(db, reports: str, key: str) -> dict:
     """The care plans shown in the patient's portal, by note id."""
     return {d.id: (d.to_dict() or {}) for d in db.collection(reports).document(key).collection(CARE_PLANS).stream()}
@@ -556,7 +580,9 @@ def delete_all(db, reports: str, key: str):
 
 def export_data(db, reports: str, key: str) -> dict:
     ref = db.collection(reports).document(key)
-    return {"clinical_details": load_details(db, reports, key), "clinical_notes": sort_notes(load_notes(db, reports, key)),
+    intake = ref.collection(CLINICAL).document(INTAKE_DOC).get()
+    return {"clinical_details": load_details(db, reports, key), "clinical_intake": (intake.to_dict() or {}) if intake.exists else {},
+            "clinical_notes": sort_notes(load_notes(db, reports, key)),
             "care_plans_shared": [{"id": d.id, **(d.to_dict() or {})} for d in ref.collection(CARE_PLANS).stream()]}
 
 
@@ -564,6 +590,21 @@ def export_data(db, reports: str, key: str) -> dict:
 def _st():
     import streamlit as st
     return st
+
+
+TAB_LABELS = ("Notes", "New note", "Patient details", "Export")
+
+
+def tabs_key(key: str) -> str:
+    """The session key of a patient's notes tabs: set it to a tab label to open that tab."""
+    return f"cn_tabs::{key}"
+
+
+def open_note_for(key: str, note_id: str):
+    """Make the notes panel open this patient's note in 'New note' the next time it is drawn (used by the intake)."""
+    st = _st()
+    st.session_state[f"cn_new_id::{key}"] = note_id
+    st.session_state[tabs_key(key)] = "New note"
 
 
 _SKETCH = None
@@ -646,10 +687,11 @@ def render_clinician(db, reports: str, who: str, fail, audit, pick_patient, allo
         if _app_login_controls(key, {"profile": profile, "invite": invite, "notify": notify}, f"just::{just}") or \
                 st.button("OK", key=f"cn_just_ok::{just}"):
             st.session_state.pop(f"cn_just_shared::{key}", None)
-    t_notes, t_new, t_details, t_export = st.tabs(["Notes", "New note", "Patient details", "Export"])
+    t_notes, t_new, t_details, t_export = st.tabs(list(TAB_LABELS), key=tabs_key(key), on_change="rerun")
 
     ctx = {"ai": ai, "ai_label": ai_label, "ai_off": ai_off_reason, "shared": shared, "profile": profile, "invite": invite, "notify": notify, "alerts": details.get("alerts") or "", "age": age_years(details.get("dob"), today),
-           "sex": details.get("sex") or "", "occupation": details.get("occupation") or "", "activity": details.get("activity") or "", "notes": notes}
+           "sex": details.get("sex") or "", "occupation": details.get("occupation") or "", "activity": details.get("activity") or "", "notes": notes,
+           "conditions": details.get("conditions") or "", "medication": details.get("medication") or "", "allergies": details.get("allergies") or ""}
     with t_notes:
         _render_notes(db, reports, key, notes, who, fail, audit, ctx)
     with t_new:
@@ -1005,7 +1047,8 @@ def _ai_section(key, note_id, prefix, template, fields, ctx, fail, audit):
                     try:
                         reply = ai(ai_suggestion_prompt(template, fields, ctx.get("alerts", ""), ctx.get("age"), ctx.get("sex", ""),
                                                         ctx.get("occupation", ""), ctx.get("activity", ""),
-                                                        previous_visits(ctx.get("notes") or [], note_id)), json_mode=True)
+                                                        previous_visits(ctx.get("notes") or [], note_id), ctx.get("conditions", ""),
+                                                        ctx.get("medication", ""), ctx.get("allergies", "")), json_mode=True)
                         st.session_state[held] = {**parse_suggestions(reply), "v": secrets.token_hex(3)}
                         audit("clinical_note_ai_suggest", key, note=note_id)
                         status.update(label="✓ Suggestions ready below", state="complete")
@@ -1018,8 +1061,8 @@ def _ai_section(key, note_id, prefix, template, fields, ctx, fail, audit):
             st.caption(f"AI service: {ctx['ai_label']}")
         sugg = st.session_state.get(held)
         if not sugg:
-            st.caption("Sent: this note, earlier visits, alerts, age, sex, occupation and activity. Never the patient's name, date of birth, "
-                       "address or contact details.")
+            st.caption("Sent: this note, earlier visits, alerts, age, sex, occupation, activity, medical history, medication and allergies. "
+                       "Never the patient's name, date of birth, address or contact details.")
             return
         labels = {k: lab for k, lab, _h, _p in TEMPLATES[template]["fields"]}
         targets = AI_TARGETS[template]
@@ -1150,7 +1193,8 @@ def _render_details(db, reports, key, profile, details, who, fail, audit, today)
                 raw[k] = st.selectbox(label, SEX_CHOICES, index=SEX_CHOICES.index(details.get("sex")) if details.get("sex") in SEX_CHOICES else 0,
                                       format_func=lambda x: x or "Not recorded")
                 continue
-            raw[k] = st.text_area(label, value=details.get(k) or "", max_chars=DETAIL_MAX, height=68 if k in ("address", "alerts", "activity") else 40)
+            raw[k] = st.text_area(label, value=details.get(k) or "", max_chars=DETAIL_MAX,
+                                  height=68 if k in ("address", "alerts", "activity", "conditions", "medication") else 40)
         saved = st.form_submit_button("💾 Save details", type="primary", use_container_width=True)
     if not saved:
         return
