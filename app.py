@@ -67,6 +67,7 @@ import sms  # noqa: E402  (text messages to patients)
 import report_drafts  # noqa: E402  (shared report drafts: health checks on one device, force plates on another)
 import daily_plan  # noqa: E402  (the daily plan: a pre-written diary of each day's session, eating and habits)
 import clinical_notes  # noqa: E402  (clinical notes: the clinician's treatment records, on the same patient record)
+import intake  # noqa: E402  (new patient intake: details, health and consents once, then what's next)
 from helpers import (  # noqa: E402  (report files kept in private storage)
     MAX_SHARED_PDF_BYTES,
     MAX_SHARED_TOTAL_BYTES,
@@ -2023,18 +2024,219 @@ def render_portal_record_editor():
         send_portal_invite(target_id, {**current, **fields})
 
 
+# --- New patient intake: details, health and lifestyle, and consents entered once; then what happens next ---
+NOTES_EXPANDER_KEY = "exp_notes"   # the Clinical notes expander: set to True to open it
+
+
+def _intake_reset():
+    """Button callback: clear the intake for the next patient."""
+    st.session_state["in_name"] = ""
+    for k in ("intake_done", "intake_result"):
+        st.session_state.pop(k, None)
+
+
+def _intake_load(record_id: str):
+    """A patient's record, notes details and intake, as (profile, details, intake)."""
+    ref = db.collection(REPORTS).document(record_id)
+    snap = ref.get()
+    profile = (snap.to_dict() or {}) if snap.exists else {}
+    isnap = ref.collection(clinical_notes.CLINICAL).document(clinical_notes.INTAKE_DOC).get()
+    return profile, clinical_notes.load_details(db, REPORTS, record_id), ((isnap.to_dict() or {}) if isnap.exists else {})
+
+
+def render_patient_intake():
+    """Clinician screen: a new (or returning) patient's details, health and lifestyle, and consents, entered once and saved to their
+    record, their clinical notes and (when chosen) the Longevity report screen. Then: what happens next."""
+    if not db:
+        st.info("The intake needs the database.")
+        return
+    st.caption("Fill this in once: it goes into the patient's record, their clinical notes and the Longevity report screen, so nothing "
+               "needs typing twice. Nothing here is shown to the patient.")
+    name = intake.tidy_name(st.text_input("Patient full name", key="in_name", max_chars=120, placeholder="First name and surname"))
+    key = patient_key(name)
+    if name and not key:
+        st.warning("This name can't be used as a record key (it must not contain '/' and must be under 200 characters).")
+    if not key:
+        return
+    who_key = f"in_who::{key}"
+    try:
+        record_id, decided = choose_participant(key, who_key, allow_new=True, label="Is this someone already on record?")
+        current, details, intake_doc = _intake_load(record_id) if record_id else ({}, {}, {})
+    except Exception:
+        fail("Couldn't look up that name. Please try again.", "Intake lookup failed")
+        return
+    if not decided:
+        return
+    today = datetime.date.today()
+    st.caption("Updating this patient's record: what's on file is filled in below." if record_id else "A new patient record will be created.")
+    with st.form(f"in_form::{record_id or 'new'}::{key}"):
+        st.markdown("**1. About them**")
+        raw = {"name": name}
+        c1, c2 = st.columns(2)
+        raw["dob"] = c1.date_input("Date of birth", value=intake.as_date(details.get("dob")), min_value=datetime.date(1900, 1, 1),
+                                   max_value=today, format="DD/MM/YYYY")
+        sexes = clinical_notes.SEX_CHOICES
+        raw["sex"] = c2.selectbox("Sex", sexes, index=sexes.index(details.get("sex")) if details.get("sex") in sexes else 0,
+                                  format_func=lambda x: x or "Not recorded")
+        raw["address"] = st.text_area("Address", value=details.get("address") or "", height=68, max_chars=intake.TEXT_MAX)
+        c3, c4 = st.columns(2)
+        raw["email"] = c3.text_input("Email (they sign in to their app with this)", value=current.get("email") or "", max_chars=254,
+                                     placeholder="name@example.com")
+        raw["mobile"] = c4.text_input("Mobile", value=current.get("mobile") or "", max_chars=20, placeholder="07…")
+        c5, c6 = st.columns(2)
+        raw["occupation"] = c5.text_input("Occupation", value=details.get("occupation") or "", max_chars=intake.TEXT_MAX)
+        raw["gp"] = c6.text_input("GP and surgery", value=details.get("gp") or "", max_chars=intake.TEXT_MAX)
+        raw["emergency"] = st.text_input("Emergency contact", value=details.get("emergency") or "", max_chars=intake.TEXT_MAX,
+                                         placeholder="Name, relationship, phone")
+        st.markdown("**2. Health and lifestyle**")
+        for k, label, kind, ph in intake.HEALTH:
+            value = "" if k == "reason" else (details.get(k) or "")   # the reason for coming is new each time
+            if kind == "area":
+                raw[k] = st.text_area(label, value=value, height=68, max_chars=intake.TEXT_MAX, placeholder=ph)
+            else:
+                raw[k] = st.text_input(label, value=value, max_chars=intake.TEXT_MAX, placeholder=ph)
+        st.markdown("**3. Consents**")
+        privacy_ok = st.checkbox(intake.PRIVACY_LABEL, value=bool(intake_doc.get("privacy_notice_given")))
+        treatment_ok = st.checkbox(intake.TREATMENT_INFO_LABEL, value=bool(intake_doc.get("treatment_explained")))
+        care_ok = st.checkbox(CARE_CONSENT_LABEL, value=bool(current.get("care_messages_ok")))
+        marketing_ok = st.checkbox(MARKETING_CONSENT_LABEL, value=bool(current.get("marketing_ok")))
+        saved = st.form_submit_button("💾 Save and choose what's next", type="primary", use_container_width=True)
+    if saved:
+        clean = intake.clean_intake(raw, clinical_notes.SEX_CHOICES)
+        problems = intake.intake_problems(clean, care_ok, marketing_ok, current.get("email") or "", today)
+        if problems:
+            for p in problems:
+                st.warning(p)
+            return
+        who = st.session_state.get("clinician_email") or NOTES_DEFAULT_AUTHOR
+        try:
+            fields = {"name_lower": key, "name": clean["name"], "email": clean["email"], "mobile": clean["mobile"],
+                      "updated_at": firestore.SERVER_TIMESTAMP}
+            _consent_change(fields, current, "care_messages_ok", care_ok, CARE_CONSENT_LABEL, who)
+            _consent_change(fields, current, "marketing_ok", marketing_ok, MARKETING_CONSENT_LABEL, who)
+            fields.update(NO_PIN_FIELDS)
+            target_id = record_id or new_patient_id()
+            if not record_id:
+                fields["created_at"] = firestore.SERVER_TIMESTAMP
+            ref = db.collection(REPORTS).document(target_id)
+            ref.set(fields, merge=True)
+            ref.collection(clinical_notes.CLINICAL).document(clinical_notes.DETAILS_DOC).set(
+                {**intake.details_from_intake(clean), "updated_at": firestore.SERVER_TIMESTAMP, "updated_by": who}, merge=True)
+            record = {"reason": clean["reason"], "completed_at": firestore.SERVER_TIMESTAMP, "completed_by": who}
+            _consent_change(record, intake_doc, "privacy_notice_given", privacy_ok, intake.PRIVACY_LABEL, who)
+            _consent_change(record, intake_doc, "treatment_explained", treatment_ok, intake.TREATMENT_INFO_LABEL, who)
+            ref.collection(clinical_notes.CLINICAL).document(clinical_notes.INTAKE_DOC).set(record, merge=True)
+            audit("intake_saved", target_id, new=not record_id)
+            clear_participant_caches()
+            remember_participant(who_key, target_id)
+        except Exception:
+            fail("The intake couldn't be saved. Please try again.", "Saving an intake failed")
+            return
+        st.session_state["intake_done"] = {"record_id": target_id, "key": key, "reason": clean["reason"]}
+        st.session_state.pop("intake_result", None)
+        st.success(f"Saved {clean['name']}'s details.")
+        record_id = target_id
+    done = st.session_state.get("intake_done") or {}
+    if record_id and done.get("record_id") == record_id:
+        _render_intake_next(record_id, key, name, done.get("reason") or "")
+
+
+def _render_intake_next(record_id: str, key: str, name: str, reason: str):
+    """Step 2: what happens next for this patient. Each choice opens or fills in the right screen with what the intake holds."""
+    st.divider()
+    st.markdown(f"**4. What's next for {name}?** Tick one or more, then press Go.")
+    steps = [k for k, label in intake.NEXT_STEPS if st.checkbox(label, key=f"in_step::{record_id}::{k}")]
+    discipline, tier, pay = "", TIERS[0], intake.PAY_IN_APP
+    if "case_history" in steps:
+        discipline = st.radio("Case history for", intake.DISCIPLINES, horizontal=True, key=f"in_disc::{record_id}")
+    if "plan" in steps:
+        if len(TIERS) > 1:
+            tier = st.selectbox("Plan", list(TIERS), format_func=lambda t: TIER_INFO[t]["title"], key=f"in_tier::{record_id}")
+        pay = st.radio("Payment", (intake.PAID_IN_CLINIC, intake.PAY_IN_APP), key=f"in_pay::{record_id}",
+                       format_func={intake.PAID_IN_CLINIC: "Paid in clinic, or part of a package: set up the request now",
+                                    intake.PAY_IN_APP: "They'll request and pay in their app"}.get)
+    ran_key = f"in_ran::{record_id}"
+    already = st.session_state.get(ran_key) == sorted(steps) and bool(steps)
+    if already:
+        st.caption("Done. Tick something else and press Go to do more, or start another intake.")
+    if st.button("➡️ Go", type="primary", key=f"in_go::{record_id}", use_container_width=True, disabled=already):
+        try:
+            profile, details, intake_doc = _intake_load(record_id)
+        except Exception:
+            fail("Couldn't load the patient's record. Please try again.", "Intake next-step load failed")
+            return
+        clean = {**details, "name": profile.get("name") or name, "email": profile.get("email") or "", "reason": reason or intake_doc.get("reason") or ""}
+        problems = intake.step_problems(steps, clean)
+        if problems:
+            for p in problems:
+                st.warning(p)
+            return
+        who = st.session_state.get("clinician_email") or NOTES_DEFAULT_AUTHOR
+        today = datetime.date.today()
+        lines = []
+        try:
+            services = intake.services_after(profile.get("services"), steps, discipline)
+            if services != (profile.get("services") or []):
+                db.collection(REPORTS).document(record_id).set({"services": services, "updated_at": firestore.SERVER_TIMESTAMP}, merge=True)
+            if "case_history" in steps:
+                note_id = clinical_notes.start_intake_note(db, REPORTS, record_id, intake.note_prefill(clean), who, today)
+                clinical_notes.open_note_for(record_id, note_id)
+                prefix = " ".join(clean["name"].lower().split())
+                st.session_state["cn_name"] = clean["name"]
+                st.session_state.pop(f"cn_pick::{prefix}", None)       # so the notes panel picks this patient, not an earlier choice
+                st.session_state["cn_preset"] = record_id
+                st.session_state[NOTES_EXPANDER_KEY] = True
+                audit("intake_case_history_started", record_id, note=note_id)
+                lines.append("🗒️ **Case history ready.** [Clinical notes](#clinical-notes) is open below, on the New note tab, with their "
+                             "reason for coming, medical history, medication and activity filled in.")
+            if "longevity" in steps:
+                p_name = intake.tidy_name(st.session_state.get("p_name"))
+                if st.session_state.get("participant_tests") or (p_name and p_name.lower() != clean["name"].lower()):
+                    lines.append("🔬 **The Longevity report screen is in use for someone else.** Press '🔄 Clear All Tests / New Patient' "
+                                 "in the sidebar, then tick Longevity assessment and press Go again.")
+                else:
+                    st.session_state.update(intake.report_prefill(clean, today))
+                    remember_participant(f"who::{patient_key(clean['name'])}", record_id)
+                    lines.append("🔬 **Longevity report screen filled in** with their name, age, sex and email, and their record chosen: "
+                                 "[go to the Longevity report](#longevity-report).")
+            if "plan" in steps:
+                if pay == intake.PAID_IN_CLINIC:
+                    create_plan_request(f"manual-{secrets.token_hex(8)}", new_plan_request(record_id, tier, "manual"))
+                    audit("plan_request_manual", record_id, tier=tier)
+                    lines.append(f"🧭 **{TIER_INFO[tier]['title']} request set up.** It's in 📬 Plan requests; they'll answer the "
+                                 "short questionnaire in their app.")
+                else:
+                    lines.append(f"🧭 **{TIER_INFO[tier]['title']}:** they can request and pay for it in their app.")
+                if not profile.get("invited_at") and "portal" not in steps:
+                    steps.append("portal")
+            if "portal" in steps:
+                sent = send_portal_invite(record_id, {**profile, "name": clean["name"]})
+                lines.append(f"📲 **App login emailed** to {clean['email']}." if sent else
+                             "📲 **The app login wasn't emailed** (see the message above). Let them know they sign in with their email.")
+        except Exception:
+            fail("Something went wrong setting that up. What's listed below was done; please try the rest again.", "Intake next step failed")
+        st.session_state["intake_result"] = {"record_id": record_id, "lines": lines}
+        st.session_state[ran_key] = sorted(steps)   # so pressing Go again doesn't set up a second plan or send a second login
+    result = st.session_state.get("intake_result") or {}
+    if result.get("record_id") == record_id and result.get("lines"):
+        st.success("\n\n".join(result["lines"]))
+        st.button("🆕 Start another intake", key=f"in_reset::{record_id}", on_click=_intake_reset)
+
+
 def send_portal_invite(target_id: str, profile: dict):
     """Email a new patient that their portal is ready (how to sign in, and that they can request their plan). No health details."""
     if not mailer.email_on():
         st.warning("The invitation wasn't sent: no email service is set up. Please let the patient know how to sign in.")
-        return
+        return False
     try:
         reminders.send_one("invite", profile, "email")
         db.collection(REPORTS).document(target_id).set({"invited_at": firestore.SERVER_TIMESTAMP}, merge=True)
         audit("portal_invite_sent", target_id)
         st.success(f"Invitation emailed to {profile.get('email')}.")
+        return True
     except Exception:
         fail("The record was saved, but the invitation email couldn't be sent. Please try again.", "Sending a portal invitation failed")
+        return False
 
 
 def notify_care_plan_ready(key: str, profile: dict) -> str:
@@ -4070,9 +4272,15 @@ if app_mode == "Clinician Dashboard" and clinician_gate():
             t.setdefault("uid", report_drafts.new_uid())
             c_rm.button("✖", key=f"rm::{t['uid']}", on_click=_remove_test, args=(t["uid"],), help="Take this test out of the report")
 
+    with st.expander("🆕 New patient intake: details, health and consents, then choose what's next"):
+        try:
+            render_patient_intake()
+        except Exception:  # a problem in the intake must never stop the rest of the dashboard loading
+            fail("The intake couldn't load. The rest of the dashboard is unaffected.", "Intake panel failed")
     with st.expander("🧑‍⚕️ Patient portal for any patient: add or update contact details and exercises"):
         render_portal_record_editor()
-    with st.expander("🗒️ Clinical notes: case history, treatment notes, patient details"):
+    st.markdown('<div id="clinical-notes"></div>', unsafe_allow_html=True)
+    with st.expander("🗒️ Clinical notes: case history, treatment notes, patient details", key=NOTES_EXPANDER_KEY, on_change="rerun"):
         if db:
             try:
                 _staff = st.session_state.get("clinician_email") or ""
@@ -4121,7 +4329,7 @@ if app_mode == "Clinician Dashboard" and clinician_gate():
 
     render_draft_bar()
 
-    st.subheader("📋 Participant Metadata & Sign-in Email")
+    st.subheader("📋 Participant Metadata & Sign-in Email", anchor="longevity-report")
     col1, col2 = st.columns(2)
 
     with col1:
