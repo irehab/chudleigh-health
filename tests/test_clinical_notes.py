@@ -210,6 +210,26 @@ def test_plan_ready_message_has_no_health_details():
     assert len(msg) <= 160 and "http" not in msg
 
 
+def test_ticked_suggestions_go_into_the_box_and_keep_own_writing():
+    items = ["STM lumbar paraspinals", "Hip flexor stretch", "Thoracic mobilisation"]
+    box = cn.merge_ticked("My own line", items, ["Hip flexor stretch"])
+    assert box == "My own line\n- Hip flexor stretch"
+    box = cn.merge_ticked(box, items, ["STM lumbar paraspinals", "Hip flexor stretch"])
+    assert box == "My own line\n- STM lumbar paraspinals\n- Hip flexor stretch"
+    assert cn.merge_ticked(box, items, []) == "My own line"
+    dx = ["Lumbar facet irritation", "L5 spondylolysis"]
+    imp = cn.merge_ticked("", dx, dx, bullet="", own="Nerve root irritation L5/S1")
+    assert imp == "Lumbar facet irritation\nL5 spondylolysis\nNerve root irritation L5/S1"
+    imp = cn.merge_ticked(imp, dx, ["L5 spondylolysis"], bullet="", own="NRI L5/S1 right", old_own="Nerve root irritation L5/S1")
+    assert imp == "L5 spondylolysis\nNRI L5/S1 right"
+    assert cn.exercise_item({"name": "Dead bug", "dose": "2 x 8", "cue": "Back down"}) == "Dead bug: 2 x 8 (Back down)"
+    out = cn.parse_suggestions('{"treatment": ["STM"], "home_advice": ["Walk every 45 minutes"]}')
+    assert out["home_advice"] == ["Walk every 45 minutes"]
+    for t in ("initial", "follow_up"):
+        keys = [k for k, *_ in cn.TEMPLATES[t]["fields"]]
+        assert set(cn.AI_TARGETS[t].values()) <= set(keys)
+
+
 if __name__ == "__main__":
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for t in tests:
