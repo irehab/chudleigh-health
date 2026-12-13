@@ -941,6 +941,11 @@ def _add_to_box(widget_key: str, text: str, note_id: str):
     st.session_state[f"cn_ai_used::{note_id}"] = True
 
 
+def _flag(name: str):
+    """Button callback: remember that the button was pressed (runs before the page redraws)."""
+    _st().session_state[name] = True
+
+
 def _add_plan(prefix: str, targets: dict, plan: dict, note_id: str):
     for kind, points in plan.items():
         if points:
@@ -960,26 +965,35 @@ def _ai_section(key, note_id, prefix, template, fields, ctx, fail, audit):
             st.warning("AI suggestions aren't available because " + (ctx.get("ai_off") or "no AI service is set up on the server."))
             return
         ready = can_suggest(template, fields)
-        if not ready:
-            st.caption("Write the history and findings (and your clinical impression if you have one), tap outside the box, then press the button.")
-        elif not fields.get(IMPRESSION_FIELD):
+        if ready and not fields.get(IMPRESSION_FIELD):
             st.caption("No clinical impression yet: the AI will suggest the most likely diagnosis and build the plan on it, for you to confirm.")
         missing = [lab for k, lab in (("age", "date of birth"), ("sex", "sex"), ("occupation", "occupation"), ("activity", "activity and goals"))
                    if not ctx.get(k) and ctx.get(k) != 0]
         if missing:
             st.caption("Better plans come from more detail: add " + ", ".join(missing) + " under 'Patient details'.")
-        if st.button("✨ Suggest treatment, plan and exercises", key=f"{prefix}::ai", disabled=not ready):
-            with st.spinner("Asking the AI…"):
-                try:
-                    reply = ai(ai_suggestion_prompt(template, fields, ctx.get("alerts", ""), ctx.get("age"), ctx.get("sex", ""),
-                                                    ctx.get("occupation", ""), ctx.get("activity", ""),
-                                                    previous_visits(ctx.get("notes") or [], note_id)), json_mode=True)
-                    st.session_state[held] = parse_suggestions(reply)
-                    audit("clinical_note_ai_suggest", key, note=note_id)
-                except ValueError as e:
-                    st.warning(str(e))
-                except Exception:
-                    fail("The AI couldn't make suggestions just now. Please try again.", "Clinical note AI suggestion failed", ai=True)
+        # Always pressable, and the press is caught by a callback, so a tap that also closes the keyboard or leaves a box still counts.
+        asked = f"cn_ai_req::{note_id}"
+        st.button("✨ Suggest treatment, plan and exercises", key=f"{prefix}::ai", type="primary", use_container_width=True,
+                  on_click=_flag, args=(asked,))
+        if st.session_state.pop(asked, False):
+            if not ready:
+                st.warning("Write some history, findings or your clinical impression first, then press the button again.")
+            else:
+                with st.status("Asking the AI… this usually takes 10 to 30 seconds.", expanded=False) as status:
+                    try:
+                        reply = ai(ai_suggestion_prompt(template, fields, ctx.get("alerts", ""), ctx.get("age"), ctx.get("sex", ""),
+                                                        ctx.get("occupation", ""), ctx.get("activity", ""),
+                                                        previous_visits(ctx.get("notes") or [], note_id)), json_mode=True)
+                        st.session_state[held] = parse_suggestions(reply)
+                        audit("clinical_note_ai_suggest", key, note=note_id)
+                        status.update(label="✓ Suggestions ready below", state="complete")
+                    except ValueError as e:
+                        status.update(label=str(e), state="error")
+                    except Exception:
+                        status.update(label="The AI didn't answer. The reason is shown below.", state="error")
+                        fail("The AI couldn't make suggestions just now. Please try again.", "Clinical note AI suggestion failed", ai=True)
+        if ctx.get("ai_label"):
+            st.caption(f"AI service: {ctx['ai_label']}")
         sugg = st.session_state.get(held)
         if not sugg:
             st.caption("Sent: this note, earlier visits, alerts, age, sex, occupation and activity. Never the patient's name, date of birth, "
