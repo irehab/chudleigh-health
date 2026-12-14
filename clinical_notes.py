@@ -684,8 +684,6 @@ def render_clinician(db, reports: str, who: str, fail, audit, pick_patient, allo
         return
     name = profile.get("name") or key
 
-    if details.get("alerts"):
-        st.error(f"⚠️ {details['alerts']}")
     just = st.session_state.get(f"cn_just_shared::{key}")
     if just:
         st.success("🔒 Note signed, and the advice and patient plan are now in the patient's app.")
@@ -765,7 +763,8 @@ def _render_signed(db, reports, key, n, t, who, fail, audit, ctx=None):
         st.caption("This note has as many addenda as it can hold. Write a general note instead.")
         return
     with st.form(f"cn_add::{key}::{n['id']}", clear_on_submit=True):
-        text = st.text_area("Add an addendum (signed notes can't be changed)", max_chars=ADDENDUM_MAX, height=80)
+        text = st.text_area("Add an addendum (signed notes can't be changed)", max_chars=ADDENDUM_MAX, height=80,
+                            key=f"cn_add_text::{n['id']}")   # one per signed note: each needs its own name
         if st.form_submit_button("Add addendum"):
             text = clean_note(text, limit=ADDENDUM_MAX)
             if not text:
@@ -949,7 +948,8 @@ def _share_controls(db, reports, key, n, who, fail, audit, ctx):
         return
     if shared:
         st.success(f"📲 The advice and patient plan from this note are in the patient's app (shared {str(shared.get('shared_iso', ''))[:10]}).")
-        _app_login_controls(key, ctx, n["id"])
+        if st.session_state.get(f"cn_just_shared::{key}") != n["id"]:     # just signed: the message at the top already offers this
+            _app_login_controls(key, ctx, n["id"])
         if st.button("Remove from the patient's app", key=f"cn_unshare::{n['id']}"):
             try:
                 unshare_note(db, reports, key, n["id"])
