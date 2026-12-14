@@ -600,11 +600,16 @@ def tabs_key(key: str) -> str:
     return f"cn_tabs::{key}"
 
 
+def open_tab(key: str, tab: str):
+    """Make this patient's notes panel open on a tab the next time it is drawn (safe to call from a button callback or another screen)."""
+    if tab in TAB_LABELS:
+        _st().session_state[f"cn_tab_next::{key}"] = tab
+
+
 def open_note_for(key: str, note_id: str):
     """Make the notes panel open this patient's note in 'New note' the next time it is drawn (used by the intake)."""
-    st = _st()
-    st.session_state[f"cn_new_id::{key}"] = note_id
-    st.session_state[tabs_key(key)] = "New note"
+    _st().session_state[f"cn_new_id::{key}"] = note_id
+    open_tab(key, "New note")
 
 
 _SKETCH = None
@@ -687,6 +692,9 @@ def render_clinician(db, reports: str, who: str, fail, audit, pick_patient, allo
         if _app_login_controls(key, {"profile": profile, "invite": invite, "notify": notify}, f"just::{just}") or \
                 st.button("OK", key=f"cn_just_ok::{just}"):
             st.session_state.pop(f"cn_just_shared::{key}", None)
+    wanted = st.session_state.pop(f"cn_tab_next::{key}", None)
+    if wanted in TAB_LABELS:
+        st.session_state[tabs_key(key)] = wanted
     t_notes, t_new, t_details, t_export = st.tabs(list(TAB_LABELS), key=tabs_key(key), on_change="rerun")
 
     ctx = {"ai": ai, "ai_label": ai_label, "ai_off": ai_off_reason, "shared": shared, "profile": profile, "invite": invite, "notify": notify, "alerts": details.get("alerts") or "", "age": age_years(details.get("dob"), today),
@@ -1178,7 +1186,7 @@ def _render_new_note(db, reports, key, notes, who, fail, audit, today, ctx=None)
 def _render_details(db, reports, key, profile, details, who, fail, audit, today):
     st = _st()
     st.caption("Email and mobile are the same ones the portal, reminders and invitations use: change them here or there. "
-               "Messages still only go to patients who agreed to them (set under 'Patient portal for any patient').")
+               "Messages still only go to patients who agreed to them (set on their App & exercises tab).")
     with st.form(f"cn_details::{key}"):
         c1, c2 = st.columns(2)
         email_in = c1.text_input("Email", value=profile.get("email") or "", max_chars=254)
@@ -1206,7 +1214,7 @@ def _render_details(db, reports, key, profile, details, who, fail, audit, today)
         st.warning("That mobile number isn't a UK mobile number (07…).")
         return
     if email != (profile.get("email") or "") and not email and profile.get("email"):
-        st.warning("Removing the email stops this patient signing in to their portal. Change it under 'Patient portal for any patient' if you mean to.")
+        st.warning("Removing the email stops this patient signing in to their portal. Change it on their App & exercises tab if you mean to.")
         return
     from google.cloud import firestore
     try:

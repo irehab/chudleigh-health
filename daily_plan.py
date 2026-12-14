@@ -1249,9 +1249,26 @@ def _assign_screen(st, db, reports: str, key: str, prof: dict, library: dict, te
             fail("Couldn't stop the plan. Please try again.", "Daily plan stop failed")
 
 
-def render_clinician(db, reports: str, who: str, fail, pick_patient, today=None, ai=None, ai_label: str = ""):
+def render_patient_plan(db, reports: str, key: str, prof: dict, who: str, fail, today=None, ai=None):
+    """One patient's daily plan: give them a plan, or see and change theirs (the patient workspace's Plans tab)."""
+    st = _st()
+    today = as_date(today) or datetime.date.today()
+    try:
+        library, templates = load_library(db), load_templates(db)
+    except Exception:
+        fail("Couldn't load the daily plans. Please try again.", "Daily plan patient load failed")
+        return
+    if not templates:
+        st.info("Make a plan in Clinic → Daily plans → Plan builder first (or add the sample library in its Library tab).")
+        return
+    _assign_screen(st, db, reports, key, prof or {}, library, templates, who, fail, today, ai=ai)
+
+
+def render_clinician(db, reports: str, who: str, fail, pick_patient=None, today=None, ai=None, ai_label: str = "", open_patient=None):
     """The clinician's daily plan tools: who needs a look, giving a patient a plan, the plan builder and the library.
 
+    pick_patient: callable() -> (key, profile) for the 'Give a patient a plan' tab; None leaves that tab out (it lives in each
+    patient's workspace instead). open_patient: optional button callback(key) to open a patient from 'Who needs you'.
     ai: optional callable(prompt, json_mode=bool) -> str (the app's generate()); without it the AI buttons are hidden."""
     st = _st()
     today = as_date(today) or datetime.date.today()
@@ -1260,7 +1277,11 @@ def render_clinician(db, reports: str, who: str, fail, pick_patient, today=None,
     except Exception:
         fail("Couldn't load the daily plans. Please try again.", "Daily plan clinician load failed")
         return
-    t_need, t_assign, t_build, t_lib = st.tabs(["Who needs you", "Give a patient a plan", "Plan builder", "Library"])
+    if pick_patient:
+        t_need, t_assign, t_build, t_lib = st.tabs(["Who needs you", "Give a patient a plan", "Plan builder", "Library"])
+    else:
+        t_need, t_build, t_lib = st.tabs(["Who needs you", "Plan builder", "Library"])
+        t_assign = None
 
     with t_need:
         st.caption(f"Patients who have been quiet for {QUIET_DAYS}+ days or flagged pain in the last {PAIN_DAYS} days come first.")
@@ -1299,19 +1320,22 @@ def render_clinician(db, reports: str, who: str, fail, pick_patient, today=None,
             for kind, val in fl:
                 text.append(f"🟠 quiet {val} days" if kind == "quiet" else f"🔴 pain flagged {val}")
             st.markdown(f"**{name}** · {tname} · day {n} · {c} of last 7 days · " + (", ".join(text) if text else "🟢 on track"))
+            if open_patient:
+                st.button(f"👤 Open {name}", key=f"dp_open::{key}", on_click=open_patient, args=(key,))
             if key in summaries:
                 summary, suggestion = summaries[key]
                 st.caption(f"✨ {summary}" + (f" **Suggestion:** {suggestion}" if suggestion else ""))
         if summaries:
             st.caption("AI summaries are for you only and aren't saved. Check the facts before acting on them.")
 
-    with t_assign:
-        if not templates:
-            st.info("Make a plan in the Plan builder first (or add the sample library in the Library tab).")
-        else:
-            key, prof = pick_patient()
-            if key:
-                _assign_screen(st, db, reports, key, prof or {}, library, templates, who, fail, today, ai=ai)
+    if t_assign is not None:
+        with t_assign:
+            if not templates:
+                st.info("Make a plan in the Plan builder first (or add the sample library in the Library tab).")
+            else:
+                key, prof = pick_patient()
+                if key:
+                    _assign_screen(st, db, reports, key, prof or {}, library, templates, who, fail, today, ai=ai)
 
     with t_build:
         if not library:

@@ -94,7 +94,7 @@ def intake_problems(clean: dict, care_ok: bool, marketing_ok: bool, current_emai
     if clean.get("email") is None:
         problems.append("That email address doesn't look right.")
     elif current_email and not clean.get("email"):
-        problems.append("Removing the email stops this patient signing in to their app. Change it under 'Patient portal for any patient' "
+        problems.append("Removing the email stops this patient signing in to their app. Change it on their App & exercises tab "
                         "if you mean to.")
     if clean.get("mobile") is None:
         problems.append("That mobile number isn't a UK mobile number (07…).")

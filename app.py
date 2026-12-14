@@ -1917,30 +1917,8 @@ def _consent_change(fields: dict, current: dict, name: str, value: bool, wording
         fields[f"{name}_wording"] = wording if value else ""
 
 
-def render_portal_record_editor():
-    """Clinician screen: give any patient (osteopathy, physio or Longevity) a portal record, or update one: contact details, consent and exercises."""
-    st.caption("For any patient, not only Longevity clients. Patients sign in with a code we email them, so an email is needed. "
-               "Reminder emails go only to patients who agreed to care messages.")
-    name = st.text_input("Patient full name", key="pr_name", max_chars=120)
-    key = patient_key(name)
-    if name and not key:
-        st.warning("This name can't be used as a record key (it must not contain '/' and must be under 200 characters).")
-    if not key or not db:
-        return
-    who_key = f"pr_who::{key}"
-    try:
-        record_id, decided = choose_participant(key, who_key, allow_new=True, label="Which patient is this?")
-        current = {}
-        if record_id:
-            snap = db.collection(REPORTS).document(record_id).get()
-            current = (snap.to_dict() or {}) if snap.exists else {}
-    except Exception:
-        fail("Couldn't look up that name. Please try again.", "Portal record lookup failed")
-        return
-    if not decided:
-        return
-    st.caption("Updating this patient's existing record." if record_id else "A new record will be created.")
-
+def _render_portal_record_form(record_id, key: str, name: str, current: dict, who_key: str):
+    """The portal record form for one patient (record_id None = a new record): services, contact, consent, exercises, reminders."""
     with st.form(f"pr_form::{record_id or 'new'}::{key}"):
         services = st.multiselect("Seen for", SERVICES, default=[s for s in (current.get("services") or []) if s in SERVICES])
         c1, c2 = st.columns(2)
@@ -2025,7 +2003,6 @@ def render_portal_record_editor():
 
 
 # --- New patient intake: details, health and lifestyle, and consents entered once; then what happens next ---
-NOTES_EXPANDER_KEY = "exp_notes"   # the Clinical notes expander: set to True to open it
 
 
 def _intake_reset():
@@ -2181,29 +2158,17 @@ def _render_intake_next(record_id: str, key: str, name: str, reason: str):
             if "case_history" in steps:
                 note_id = clinical_notes.start_intake_note(db, REPORTS, record_id, intake.note_prefill(clean), who, today)
                 clinical_notes.open_note_for(record_id, note_id)
-                prefix = " ".join(clean["name"].lower().split())
-                st.session_state["cn_name"] = clean["name"]
-                st.session_state.pop(f"cn_pick::{prefix}", None)       # so the notes panel picks this patient, not an earlier choice
-                st.session_state["cn_preset"] = record_id
-                st.session_state[NOTES_EXPANDER_KEY] = True
                 audit("intake_case_history_started", record_id, note=note_id)
-                lines.append("🗒️ **Case history ready.** [Clinical notes](#clinical-notes) is open below, on the New note tab, with their "
-                             "reason for coming, medical history, medication and activity filled in.")
+                lines.append("🗒️ **Case history ready** on the Notes tab, with their reason for coming, medical history, medication and "
+                             "activity filled in.")
             if "longevity" in steps:
-                p_name = intake.tidy_name(st.session_state.get("p_name"))
-                if st.session_state.get("participant_tests") or (p_name and p_name.lower() != clean["name"].lower()):
-                    lines.append("🔬 **The Longevity report screen is in use for someone else.** Press '🔄 Clear All Tests / New Patient' "
-                                 "in the sidebar, then tick Longevity assessment and press Go again.")
-                else:
-                    st.session_state.update(intake.report_prefill(clean, today))
-                    remember_participant(f"who::{patient_key(clean['name'])}", record_id)
-                    lines.append("🔬 **Longevity report screen filled in** with their name, age, sex and email, and their record chosen: "
-                                 "[go to the Longevity report](#longevity-report).")
+                lines.append("🔬 **Longevity assessment:** the Longevity tab has their name, age, sex and email filled in, and their "
+                             "record chosen.")
             if "plan" in steps:
                 if pay == intake.PAID_IN_CLINIC:
                     create_plan_request(f"manual-{secrets.token_hex(8)}", new_plan_request(record_id, tier, "manual"))
                     audit("plan_request_manual", record_id, tier=tier)
-                    lines.append(f"🧭 **{TIER_INFO[tier]['title']} request set up.** It's in 📬 Plan requests; they'll answer the "
+                    lines.append(f"🧭 **{TIER_INFO[tier]['title']} request set up.** It's on their Plans tab (and in Clinic → Plan requests); they'll answer the "
                                  "short questionnaire in their app.")
                 else:
                     lines.append(f"🧭 **{TIER_INFO[tier]['title']}:** they can request and pay for it in their app.")
@@ -2212,15 +2177,518 @@ def _render_intake_next(record_id: str, key: str, name: str, reason: str):
             if "portal" in steps:
                 sent = send_portal_invite(record_id, {**profile, "name": clean["name"]})
                 lines.append(f"📲 **App login emailed** to {clean['email']}." if sent else
-                             "📲 **The app login wasn't emailed** (see the message above). Let them know they sign in with their email.")
+                             "📲 **The app login wasn't emailed** (no email service, or sending failed). Let them know they sign in with their email.")
+            went_ok = True
         except Exception:
+            went_ok = False
             fail("Something went wrong setting that up. What's listed below was done; please try the rest again.", "Intake next step failed")
         st.session_state["intake_result"] = {"record_id": record_id, "lines": lines}
         st.session_state[ran_key] = sorted(steps)   # so pressing Go again doesn't set up a second plan or send a second login
+        if went_ok:                                  # straight into their workspace, on the tab for the first thing chosen
+            landing = next((tab for step, tab in (("case_history", "Notes"), ("longevity", "Longevity"), ("plan", "Plans"))
+                            if step in steps), "Overview")
+            _open_patient(record_id, landing)
+            st.rerun()
     result = st.session_state.get("intake_result") or {}
     if result.get("record_id") == record_id and result.get("lines"):
         st.success("\n\n".join(result["lines"]))
         st.button("🆕 Start another intake", key=f"in_reset::{record_id}", on_click=_intake_reset)
+
+
+# --- Clinician dashboard layout ---
+# Start by choosing what you're doing: a new patient (the intake), an existing patient (their workspace, with tabs for everything
+# about them), or clinic-wide work (plan requests, daily plans). One current patient is used by every tab, so a name is never
+# typed twice.
+NAV_KEY = "nav"
+NAV_NEW, NAV_PATIENT, NAV_CLINIC = "new", "patient", "clinic"
+NAV_LABELS = {NAV_NEW: "🆕 New patient", NAV_PATIENT: "👤 Existing patient", NAV_CLINIC: "🏥 Clinic"}
+CUR_PATIENT = "cur_patient"
+WS_TAB_KEY, WS_TAB_NEXT = "ws_tab", "ws_tab_next"
+WS_TABS = ("Overview", "Notes", "Longevity", "Plans", "App & exercises", "Records")
+# The Longevity report screen's boxes, kept while the clinician is on another screen (Streamlit forgets a box that isn't drawn).
+# Only boxes whose default is empty, so keeping them never shows a warning. The queued tests themselves are kept anyway.
+KEEP_REPORT_KEYS = ("p_name", "p_age", "p_email", "p_sex", "p_height", "p_bm", "rb_half", "approver_name", "chk_approved",
+                    "cmp_note", "cmp_note_by", "cmp_interpretation", "cmp_meaning", *TEXT_KEYS)
+KEEP_REPORT_PREFIXES = ("in::", "verified::")
+
+
+def keep_report_screen():
+    """Run before anything is drawn: keeps the Longevity report screen as it was while another screen is open."""
+    for k in list(st.session_state.keys()):
+        if isinstance(k, str) and (k in KEEP_REPORT_KEYS or k.startswith(KEEP_REPORT_PREFIXES)):
+            st.session_state[k] = st.session_state[k]
+
+
+def _nav_to(nav: str):
+    st.session_state[NAV_KEY] = nav
+
+
+def _open_patient(record_id: str, tab: str = "Overview"):
+    """Open a patient's workspace on a tab (safe in a button callback)."""
+    if st.session_state.get(CUR_PATIENT) != record_id:
+        st.session_state.pop("dr_export", None)
+    st.session_state[CUR_PATIENT] = record_id
+    st.session_state[NAV_KEY] = NAV_PATIENT
+    st.session_state[WS_TAB_NEXT] = tab if tab in WS_TABS else "Overview"
+
+
+def _open_patient_plans(record_id: str):
+    _open_patient(record_id, "Plans")
+
+
+def _change_patient():
+    st.session_state.pop(CUR_PATIENT, None)
+    st.session_state.pop("dr_export", None)
+
+
+def _ws_quick(record_id: str, tab: str):
+    """Overview button callback: go to one of the patient's tabs (Notes opens on 'New note')."""
+    st.session_state[WS_TAB_NEXT] = tab
+    if tab == "Notes":
+        clinical_notes.open_tab(record_id, "New note")
+
+
+def _start_intake(name: str = "", record_id: str = None):
+    """Open the intake, for a new name or to update an existing patient's details."""
+    st.session_state[NAV_KEY] = NAV_NEW
+    st.session_state["in_name"] = intake.tidy_name(name)
+    for k in ("intake_done", "intake_result"):
+        st.session_state.pop(k, None)
+    if record_id:
+        remember_participant(f"in_who::{patient_key(intake.tidy_name(name))}", record_id)
+
+
+def render_nav() -> str:
+    """The three choices at the top of the dashboard. Returns the one in use (None until one is chosen)."""
+    nav = st.session_state.get(NAV_KEY)
+    cols = st.columns(3)
+    for col, (k, label) in zip(cols, NAV_LABELS.items()):
+        col.button(label, key=f"nav::{k}", type="primary" if nav == k else "secondary", use_container_width=True,
+                   on_click=_nav_to, args=(k,))
+    if not nav:
+        st.info("**What are you doing?**\n\n"
+                "- **🆕 New patient:** the intake form, then choose what's next (case history, Longevity assessment, plan, app login).\n"
+                "- **👤 Existing patient:** find them once, then everything about them is in tabs: notes, Longevity, plans, app and records.\n"
+                "- **🏥 Clinic:** plan requests, and daily plans across all your patients.")
+    return nav
+
+
+def _ws_recent(limit: int = 20) -> list:
+    """The patients whose records changed most recently, as (record_id, profile)."""
+    q = db.collection(REPORTS).order_by("updated_at", direction=firestore.Query.DESCENDING).limit(limit)
+    return [(d.id, d.to_dict() or {}) for d in q.stream() if (d.to_dict() or {}).get("name")]
+
+
+def render_find_patient():
+    """Existing patient: search by the start of a name, or pick from recent patients."""
+    typed = st.text_input("Find a patient", key="ws_find", max_chars=120, placeholder="Start typing their name")
+    prefix = " ".join(typed.lower().split())
+    try:
+        matches = _notes_find(prefix) if prefix else _ws_recent()
+    except Exception:
+        fail("Couldn't look up patients. Please try again.", "Patient search failed")
+        return
+    if prefix:
+        st.caption(f"{len(matches)} found" if matches else "No one on record with a name starting like that.")
+    elif matches:
+        st.caption("Recent patients")
+    for rid, prof in matches:
+        st.button(_notes_label(rid, prof), key=f"ws_pick::{rid}", on_click=_open_patient, args=(rid,), use_container_width=True)
+    if prefix:
+        st.button(f"🆕 {intake.tidy_name(typed)} is new: start their intake", key="ws_new", on_click=_start_intake, args=(typed,))
+
+
+def _ws_load(record_id: str):
+    """(profile, details) for the workspace, or (None, {}) if the record has gone."""
+    snap = db.collection(REPORTS).document(record_id).get()
+    if not snap.exists:
+        return None, {}
+    return snap.to_dict() or {}, clinical_notes.load_details(db, REPORTS, record_id)
+
+
+def render_patient_header(record_id: str, profile: dict, details: dict):
+    name = profile.get("name") or record_id
+    age = clinical_notes.age_years(details.get("dob"), datetime.date.today())
+    bits = [f"{age} years" if age is not None else "", details.get("sex") or "",
+            "Seen for: " + ", ".join(profile.get("services") or []) if profile.get("services") else "",
+            f"Last seen {friendly_date(profile['last_consultation'])}" if profile.get("last_consultation") else ""]
+    c1, c2 = st.columns([3, 1])
+    c1.markdown(f"### 👤 {esc(name)}")
+    if any(bits):
+        c1.caption(" · ".join(b for b in bits if b))
+    c2.button("🔄 Change patient", key="ws_change", on_click=_change_patient, use_container_width=True)
+    if details.get("alerts"):
+        st.error(f"⚠️ {details['alerts']}")
+    result = st.session_state.get("intake_result") or {}
+    if result.get("record_id") == record_id and result.get("lines"):
+        st.success("\n\n".join(result["lines"]))
+        st.button("OK", key="ws_intake_ok", on_click=lambda: st.session_state.pop("intake_result", None))
+
+
+def _when(value) -> str:
+    """A stored date or timestamp as a friendly date."""
+    return friendly_date(str(value or "")[:10]) if value else ""
+
+
+def render_overview(record_id: str, profile: dict, details: dict, notes_ok: bool):
+    """The patient at a glance, with one-tap actions."""
+    name = profile.get("name") or record_id
+    c1, c2, c3 = st.columns(3)
+    c1.button("➕ Today's note", key="ov_note", on_click=_ws_quick, args=(record_id, "Notes"), use_container_width=True,
+              type="primary", disabled=not notes_ok)
+    c2.button("🔬 Longevity assessment", key="ov_lon", on_click=_ws_quick, args=(record_id, "Longevity"), use_container_width=True)
+    c3.button("📅 Plans", key="ov_plans", on_click=_ws_quick, args=(record_id, "Plans"), use_container_width=True)
+    c4, c5, c6 = st.columns(3)
+    c4.button("📲 App & exercises", key="ov_app", on_click=_ws_quick, args=(record_id, "App & exercises"), use_container_width=True)
+    c5.button("📝 Update their intake", key="ov_intake", on_click=_start_intake, args=(name, record_id), use_container_width=True)
+    if profile.get("email") and not profile.get("invited_at"):
+        if c6.button("📧 Email their app login", key="ov_invite", use_container_width=True):
+            send_portal_invite(record_id, profile)
+    st.divider()
+    left, right = st.columns(2)
+    with left:
+        st.markdown("**Contact and app**")
+        lines = [f"Email: {profile.get('email') or 'none'}", f"Mobile: {profile.get('mobile') or 'none'}",
+                 "App login: " + (f"emailed {_when(profile.get('invited_at'))}" if profile.get("invited_at") else "not sent yet"),
+                 f"Care messages: {'yes' if profile.get('care_messages_ok') else 'no'} · Marketing: {'yes' if profile.get('marketing_ok') else 'no'}",
+                 "VALD exercise programme: " + ("set" if profile.get("exercise_link") else "none")]
+        st.markdown("\n".join(f"- {esc(x)}" for x in lines))
+        st.markdown("**Longevity**")
+        try:
+            _info, last_scan = lookup_history(record_id)
+        except Exception:
+            last_scan = None
+        st.markdown(f"- Last assessment: {esc(friendly_date(last_scan.get('assessment_date')))} ({esc(last_scan.get('tests_count'))} tests)"
+                    if last_scan else "- No assessments yet")
+    with right:
+        if notes_ok:
+            st.markdown("**Clinical notes**")
+            try:
+                notes = clinical_notes.sort_notes(clinical_notes.load_notes(db, REPORTS, record_id))[:3]
+            except Exception:
+                notes = []
+            for n in notes:
+                f = n.get("fields") or {}
+                what = f.get("impression") or f.get("pc") or f.get("a") or f.get("text") or ""
+                kind = clinical_notes.TEMPLATES.get(n.get("template"), clinical_notes.TEMPLATES["general"])["name"]
+                st.markdown(f"- {esc(friendly_date(n.get('consultation_date')))} · {esc(kind)}" + (f" · {esc(what[:80])}" if what else "")
+                            + (" · ✏️ draft" if n.get("status") != "signed" else ""))
+            if not notes:
+                st.markdown("- No notes yet")
+            if profile.get("care_plan_updated"):
+                st.caption(f"Plan shared to their app {_when(profile['care_plan_updated'])}.")
+        st.markdown("**Plans**")
+        plan = profile.get("daily_plan") or {}
+        st.markdown(f"- Daily plan: {'started ' + esc(friendly_date(plan.get('start'))) if plan.get('start') else 'none'}")
+        try:
+            reqs = [_with_id(d) for d in db.collection(PLAN_REQUESTS).where(filter=FieldFilter("patient_key", "==", record_id)).stream()]
+        except Exception:
+            reqs = []
+        open_reqs = [r for r in reqs if r.get("status") in ("requested", "in_progress")]
+        done = [r for r in reqs if r.get("status") == "delivered"]
+        st.markdown(f"- Bespoke plan: {len(open_reqs)} to do, {len(done)} delivered" if reqs else "- Bespoke plan: none")
+
+
+def render_notes_tab(record_id: str, profile: dict):
+    """The patient's clinical notes (no name box: the workspace's patient)."""
+    staff = st.session_state.get("clinician_email") or ""
+    ai_ok, ai_off = False, ""
+    if not NOTES_AI:
+        ai_off = "they're switched off on the server (NOTES_AI=off)."
+    else:
+        try:
+            ai_settings(current_provider())
+            ai_ok = get_ai_client(current_provider()) is not None
+            if not ai_ok:
+                ai_off = ("no AI service is set up on the server: AI_PROVIDER is 'gemini' but GEMINI_API_KEY isn't set. "
+                          "Set AI_PROVIDER to gemini-vertex (with GEMINI_VERTEX_LOCATION) to use Gemini on Google Cloud.")
+        except AIConfigError as e:
+            ai_off = str(e)
+        except ImportError:
+            ai_off = "the software for the chosen AI service isn't installed on the server."
+        except Exception:
+            log.exception("Clinical notes AI set-up failed")
+            ai_off = "the AI service couldn't be set up. The server logs say why."
+    clinical_notes.render_clinician(db, REPORTS, staff or NOTES_DEFAULT_AUTHOR, fail, audit, lambda: (record_id, profile),
+                                    allowed=clinical_notes.can_see_notes(staff, NOTES_USERS),
+                                    ai=(lambda prompt, json_mode=False: generate(prompt, json_mode=json_mode)) if ai_ok else None,
+                                    ai_label=AI_PROVIDERS.get(current_provider(), ""), ai_off_reason=ai_off,
+                                    invite=send_portal_invite, notify=notify_care_plan_ready)
+
+
+def _report_screen_busy() -> bool:
+    return bool(st.session_state.get("participant_tests") or st.session_state.get("draft_id")
+                or any(st.session_state.get(k) for k in TEXT_KEYS))
+
+
+def _lon_clear():
+    """Callback: empty the Longevity screen (a shared draft is kept in the database)."""
+    _clear_report_screen()
+
+
+def _lon_claim(record_id: str):
+    """Callback: the tests on the Longevity screen (with no name yet) are this patient's."""
+    st.session_state[f"lon_claim::{record_id}"] = True
+
+
+def longevity_ready(record_id: str, profile: dict, details: dict) -> bool:
+    """Make sure the Longevity report screen is for this patient before it is drawn. Fills it in when it's free; when it holds
+    someone else's work, asks what to do instead of mixing two people's results. True when the report screen can be shown."""
+    name = (profile.get("name") or "").strip()      # exactly as recorded, so the report screen finds this record by its name
+    if not name:
+        st.warning("This record has no name, so a Longevity report can't be started for it.")
+        return False
+    screen = (st.session_state.get("p_name") or "").strip()
+    if screen and intake.tidy_name(screen).lower() == intake.tidy_name(name).lower():
+        return True
+    busy = _report_screen_busy()
+    claimed = st.session_state.pop(f"lon_claim::{record_id}", False)
+    if busy and not claimed:
+        n_tests = len(st.session_state.get("participant_tests") or [])
+        what = [f"{n_tests} test{'s' if n_tests != 1 else ''} queued" if n_tests else "",
+                "a shared draft open" if st.session_state.get("draft_id") else "",
+                "drafted text" if any(st.session_state.get(k) for k in TEXT_KEYS) else ""]
+        what = ", ".join(w for w in what if w)
+        if screen:
+            st.warning(f"The Longevity screen is in use for **{esc(screen)}** ({what}). Finish theirs first, or clear it to start "
+                       f"{esc(name)}. Clearing keeps a shared draft in the database.")
+            other_key = patient_key(screen)
+            other = st.session_state.get(f"preset::who::{other_key}")
+            if not other and other_key:
+                try:
+                    ids = participant_ids(other_key)
+                    other = ids[0] if len(ids) == 1 else None
+                except Exception:
+                    other = None
+            c1, c2 = st.columns(2)
+            if other and other != record_id:
+                c1.button(f"👤 Go to {screen}", key="lon_go_other", on_click=_open_patient, args=(other, "Longevity"),
+                          use_container_width=True)
+            c2.button(f"🔄 Clear it and start {name}", key="lon_clear", on_click=_lon_clear, use_container_width=True)
+        else:
+            st.warning(f"The Longevity screen has work with no name on it ({what}).")
+            c1, c2 = st.columns(2)
+            c1.button(f"✅ It's {name}'s", key="lon_claim", on_click=_lon_claim, args=(record_id,), use_container_width=True)
+            c2.button("🔄 Clear it", key="lon_clear", on_click=_lon_clear, use_container_width=True)
+        return False
+    if screen and not busy:
+        _clear_report_screen()        # someone else's details with nothing queued: start afresh, so nothing carries over
+    st.session_state.update(intake.report_prefill({**details, "name": name, "email": profile.get("email") or ""}, datetime.date.today()))
+    remember_participant(f"who::{patient_key(name)}", record_id)
+    return True
+
+
+def render_plans_tab(record_id: str, profile: dict):
+    """The patient's daily plan and bespoke plan."""
+    who = st.session_state.get("clinician_email") or ""
+    st.markdown("#### 📅 Daily plan")
+    try:
+        ai_ok = get_ai_client(current_provider()) is not None
+    except Exception:
+        ai_ok = False
+    try:
+        daily_plan.render_patient_plan(db, REPORTS, record_id, profile, who or "clinician", fail,
+                                       ai=(lambda prompt, json_mode=False: generate(prompt, json_mode=json_mode)) if ai_ok else None)
+    except Exception:
+        fail("The daily plan couldn't load. The rest of the workspace is unaffected.", "Daily plan patient panel failed")
+    st.divider()
+    st.markdown("#### 🧭 Bespoke plan")
+    approver = who or st.text_input("Your name (recorded when you deliver a plan)", key="plans_approver", max_chars=80)
+    try:
+        reqs = [_with_id(d) for d in db.collection(PLAN_REQUESTS).where(filter=FieldFilter("patient_key", "==", record_id)).stream()]
+    except Exception:
+        fail("Couldn't load their plan requests.", "Patient plan requests failed")
+        return
+    open_reqs = sorted((r for r in reqs if r.get("status") in ("requested", "in_progress")),
+                       key=lambda r: (str(r.get("due_by") or "9999-12-31"), str(r.get("created_at") or "")))
+    for r in open_reqs:
+        _render_plan_request(r, approver)
+    delivered = sorted((r for r in reqs if r.get("status") == "delivered"), key=lambda r: str(r.get("delivered_at") or ""), reverse=True)
+    for r in delivered:
+        st.markdown(f"- ✅ {_plan_title(r.get('tier'))} · delivered {friendly_date(str(r.get('delivered_at') or '')[:10])} by {r.get('delivered_by', '')}")
+    if not reqs:
+        st.caption("No bespoke plan requests yet. They can request one in their app, or add one here.")
+    with st.expander("➕ Add a plan request (paid in clinic, by bank transfer, or part of a package)"):
+        tier = st.selectbox("Plan", list(TIERS), format_func=lambda t: TIER_INFO[t]["title"], key="ws_mp_tier")
+        if st.button("Add request", key="ws_mp_add"):
+            try:
+                create_plan_request(f"manual-{secrets.token_hex(8)}", new_plan_request(record_id, tier, "manual"))
+                audit("plan_request_manual", record_id, tier=tier)
+            except Exception:
+                fail("Couldn't add the request.", "Manual plan request failed")
+                return
+            st.rerun()
+
+
+def render_app_tab(record_id: str, profile: dict):
+    """The patient's app: contact details, consent, VALD exercise programme, reminders and their login."""
+    name = profile.get("name") or ""
+    key = patient_key(name)
+    st.caption("Patients sign in to their app with a code we email them. Reminders go only to patients who agreed to care messages.")
+    _render_portal_record_form(record_id, key, name, profile, f"pr_who::{key}")
+
+
+def render_records_tab(record_id: str, profile: dict):
+    """Data rights for this patient: export their records, stop sharing device reports, or delete everything."""
+    name = profile.get("name") or ""
+    name_key = patient_key(name)
+    st.caption("Use this to answer a data access or erasure request. Every export and deletion is written to the audit log.")
+    st.caption(retention_summary())
+    if st.button("📦 Prepare export", key="dr_export_btn"):
+        try:
+            st.session_state["dr_export"] = {"key": record_id, "json": export_participant(record_id)}
+            audit("data_export", record_id)
+        except LookupError:
+            st.warning("No record found.")
+        except Exception:
+            fail("The export failed. Please try again.", "Data export failed")
+    export = st.session_state.get("dr_export")
+    if export and export["key"] == record_id:
+        st.download_button("📥 Download export (JSON)", data=export["json"], file_name="participant_export.json",
+                           mime="application/json", key="dr_download")
+    st.divider()
+    st.markdown("**Stop sharing their device reports** (their results stay; the stored PDF files are deleted. Use this if a report "
+                "was shared by mistake.)")
+    confirm_files = st.text_input("Type their full name to confirm", key=f"dr_confirm_files::{record_id}", max_chars=120)
+    if st.button("🗂️ Remove all shared device reports", key="dr_files_btn"):
+        if patient_key(confirm_files) != name_key:
+            st.warning("The name you typed doesn't match.")
+        else:
+            try:
+                n_removed = remove_shared_files(record_id)
+                audit("report_files_removed", record_id, files_removed=n_removed)
+                clear_participant_caches()
+                st.success(f"Removed {n_removed} shared report file(s)." if n_removed else "This patient has no shared report files.")
+            except StorageError as e:
+                st.error(f"Nothing further was removed. {e}.")
+            except Exception:
+                fail("Removing the files failed. Please try again.", "Removing shared files failed")
+    st.divider()
+    st.markdown("**Delete their records** (cannot be undone; payment records are kept for accounting)")
+    confirm_text = st.text_input("Type their full name to confirm", key=f"dr_confirm::{record_id}", max_chars=120)
+    if st.button("🗑️ Permanently delete these records", key="dr_delete_btn"):
+        if patient_key(confirm_text) != name_key:
+            st.warning("The name you typed doesn't match.")
+        else:
+            try:
+                deleted_scans = delete_participant(record_id)
+                audit("participant_deleted", record_id, scans_deleted=deleted_scans)
+                clear_participant_caches()
+                st.session_state.pop("dr_export", None)
+                st.session_state.pop(CUR_PATIENT, None)
+                st.session_state["ws_deleted"] = f"Deleted {name}'s records and {deleted_scans} scan(s)."
+            except StorageError as e:
+                st.error(f"Nothing was deleted. {e}.")
+                return
+            except Exception:
+                fail("The deletion failed. Please try again.", "Participant deletion failed")
+                return
+            st.rerun()
+
+
+def render_patient_workspace():
+    """Existing patient: find them, then their header and tabs. Returns the tab containers (and the patient) so the Longevity
+    report screen can be drawn into its tab, or None while no patient is open."""
+    gone = st.session_state.pop("ws_deleted", None)
+    if gone:
+        st.success(gone)
+    record_id = st.session_state.get(CUR_PATIENT)
+    if not record_id:
+        render_find_patient()
+        return None
+    try:
+        profile, details = _ws_load(record_id)
+    except Exception:
+        fail("Couldn't load this patient. Please try again.", "Workspace load failed")
+        return None
+    if profile is None:
+        st.session_state.pop(CUR_PATIENT, None)
+        st.warning("That patient's record isn't there any more.")
+        render_find_patient()
+        return None
+    render_patient_header(record_id, profile, details)
+    wanted = st.session_state.pop(WS_TAB_NEXT, None)
+    if wanted in WS_TABS:
+        st.session_state[WS_TAB_KEY] = wanted
+    tabs = dict(zip(WS_TABS, st.tabs(list(WS_TABS), key=WS_TAB_KEY, on_change="rerun")))
+    notes_ok = clinical_notes.can_see_notes(st.session_state.get("clinician_email") or "", NOTES_USERS)
+    sections = (("Overview", lambda: render_overview(record_id, profile, details, notes_ok)),
+                ("Notes", lambda: render_notes_tab(record_id, profile)),
+                ("Plans", lambda: render_plans_tab(record_id, profile)),
+                ("App & exercises", lambda: render_app_tab(record_id, profile)),
+                ("Records", lambda: render_records_tab(record_id, profile)))
+    for tab, draw in sections:
+        with tabs[tab]:
+            try:
+                draw()
+            except Exception:  # a problem in one tab must never stop the others loading
+                fail(f"The {tab} tab couldn't load. The other tabs are unaffected.", f"Workspace {tab} tab failed")
+    with tabs["Longevity"]:
+        with st.expander("📈 Add VALD force plate tests to their record (the charts in their app)"):
+            try:
+                render_force_plate_upload(record_id, profile.get("name") or "")
+            except Exception:
+                fail("The force plate upload couldn't load.", "Workspace force plate upload failed")
+    return {"tabs": tabs, "record_id": record_id, "profile": profile, "details": details}
+
+
+def render_clinic():
+    """Clinic-wide work: plan requests, and daily plans across all patients."""
+    t_req, t_dp = st.tabs(["📬 Plan requests", "📅 Daily plans"])
+    with t_req:
+        who = st.session_state.get("clinician_email") or ""
+        approver = who or st.text_input("Your name (recorded when you deliver a plan)", key="clinic_approver", max_chars=80)
+        try:
+            render_plan_requests(approver)
+        except Exception:
+            fail("The plan requests couldn't load.", "Clinic plan requests failed")
+    with t_dp:
+        if not db:
+            st.info("Daily plans need the database.")
+            return
+        try:
+            ai_ok = get_ai_client(current_provider()) is not None
+        except Exception:
+            ai_ok = False
+        try:
+            daily_plan.render_clinician(db, REPORTS, st.session_state.get("clinician_email") or "clinician", fail, pick_patient=None,
+                                        ai=(lambda prompt, json_mode=False: generate(prompt, json_mode=json_mode)) if ai_ok else None,
+                                        ai_label=AI_PROVIDERS.get(current_provider(), ""), open_patient=_open_patient_plans)
+        except Exception:
+            fail("The daily plans couldn't load.", "Clinic daily plans failed")
+
+
+def render_report_queue_sidebar():
+    """Sidebar: the tests queued on the Longevity report screen."""
+    st.sidebar.subheader("Longevity tests queued")
+    if st.sidebar.button("🔄 Clear the Longevity screen", use_container_width=True,
+                         help="Empties the Longevity report screen. A shared draft is kept, under 'Shared drafts'."):
+        _clear_report_screen()
+        st.rerun()
+    st.sidebar.markdown(f"**Tests Queued:** {len(st.session_state.participant_tests)}")
+    for half in report_drafts.HALVES:
+        items = [(i, t) for i, t in enumerate(st.session_state.participant_tests) if report_drafts.half_of(t["type"]) == half]
+        st.sidebar.markdown(f"**{half}:** {len(items) if items else 'none yet'}")
+        for idx, t in items:
+            c_card, c_rm = st.sidebar.columns([5, 1])
+            c_card.markdown(f"<div class='test-card'><b>{esc(t['type'])}</b></div>", unsafe_allow_html=True)
+            t.setdefault("uid", report_drafts.new_uid())
+            c_rm.button("✖", key=f"rm::{t['uid']}", on_click=_remove_test, args=(t["uid"],), help="Take this test out of the report")
+
+
+def render_plan_requests_sidebar():
+    """Sidebar: how many plan requests are open, from any screen."""
+    if db and stripe.api_key:
+        periodic_payment_check()  # pick up any payment that never came back through the return page
+    if not db or st.session_state.get(NAV_KEY) == NAV_CLINIC:     # the Clinic screen shows its own count
+        return
+    try:
+        n = len(open_plan_requests())
+    except Exception:
+        return
+    if n:
+        st.sidebar.button(f"📬 {n} plan request{'s' if n != 1 else ''} to do", use_container_width=True, key="sb_plans",
+                          on_click=_nav_to, args=(NAV_CLINIC,))
 
 
 def send_portal_invite(target_id: str, profile: dict):
@@ -2255,7 +2723,7 @@ def notify_care_plan_ready(key: str, profile: dict) -> str:
         return f"Sent by {' and '.join(sent)}."
     if not profile.get("care_messages_ok"):
         return ("Nothing was sent: this patient hasn't agreed to care messages. They can still see the plan when they sign in. "
-                "Change their consent under 'Patient portal for any patient' if they agree.")
+                "Change their consent on their App & exercises tab if they agree.")
     return "Nothing was sent: no email or text service is available right now, or their contact details are missing."
 
 
@@ -2324,26 +2792,6 @@ def render_portal_exercises(key: str, client_data: dict):
         st.caption(f"Last ticked off: {friendly_date(done[-1])}.")
 
 
-def _daily_plan_pick_patient():
-    """For the daily plan screen: type a patient's name, choose between people with the same name. Returns (record_id, profile)."""
-    name = st.text_input("Patient full name", key="dp_name", max_chars=120)
-    key = patient_key(name)
-    if not key:
-        return None, None
-    try:
-        record_id, decided = choose_participant(key, f"dp_who::{key}", allow_new=False, label="Which patient is this?")
-        if not decided:
-            return None, None
-        if not record_id:
-            st.warning("No patient record has that name. Add them under 'Patient portal for any patient' first.")
-            return None, None
-        snap = db.collection(REPORTS).document(record_id).get()
-        return record_id, (snap.to_dict() or {}) if snap.exists else {}
-    except Exception:
-        fail("Couldn't look up that name. Please try again.", "Daily plan patient lookup failed")
-        return None, None
-
-
 def _notes_find(prefix: str) -> list:
     """Patients whose name starts with what was typed (up to 20), as (record_id, profile). Exact old-style records are found too."""
     found = {}
@@ -2357,12 +2805,6 @@ def _notes_find(prefix: str) -> list:
     return sorted(found.items(), key=lambda kv: (kv[1].get("name") or kv[0]).lower())
 
 
-def _notes_recent() -> list:
-    """The 15 patients seen most recently (by their last clinical note), as (record_id, profile)."""
-    q = db.collection(REPORTS).order_by("last_consultation", direction=firestore.Query.DESCENDING).limit(15)
-    return [(d.id, d.to_dict() or {}) for d in q.stream() if (d.to_dict() or {}).get("last_consultation")]
-
-
 def _notes_label(record_id: str, profile: dict) -> str:
     bits = [profile.get("name") or record_id]
     if profile.get("last_consultation"):
@@ -2370,51 +2812,6 @@ def _notes_label(record_id: str, profile: dict) -> str:
     if profile.get("email"):
         bits.append(profile["email"])
     return " · ".join(bits)
-
-
-def _notes_pick_patient():
-    """For clinical notes: pick from recent patients, search by the start of a name, or start a record for a new patient.
-    Returns (record_id, profile)."""
-    typed = st.text_input("Find a patient", key="cn_name", max_chars=120, placeholder="Start typing their name, or pick from recent patients below")
-    prefix = " ".join(typed.lower().split())
-    try:
-        matches = _notes_find(prefix) if prefix else _notes_recent()
-    except Exception:
-        fail("Couldn't look up patients. Please try again.", "Clinical notes patient lookup failed")
-        return None, None
-    NEW = "__new__"
-    options = [rid for rid, _ in matches] + ([NEW] if prefix else [])
-    profiles = dict(matches)
-    if not options:
-        st.caption("Start typing a name to find a patient or add a new one.")
-        return None, None
-    preset = st.session_state.pop("cn_preset", None)
-    choice = st.selectbox("Patient" if prefix else "Recent patients", options, index=options.index(preset) if preset in options else None,
-                          placeholder="Choose a patient", key=f"cn_pick::{prefix}",
-                          format_func=lambda o: f"➕ New patient: {typed.strip()}" if o == NEW else _notes_label(o, profiles.get(o, {})))
-    if choice is None:
-        return None, None
-    if choice != NEW:
-        return choice, profiles.get(choice, {})
-    name = typed.strip()
-    key = patient_key(name)
-    if not key or len(name.split()) < 2:
-        st.warning("Type the patient's full name (first name and surname) to start a record.")
-        return None, None
-    services = st.multiselect("Seen for", SERVICES, default=["Osteopathy"], key=f"cn_new_services::{key}")
-    if not st.button("➕ Start a record for this patient", key=f"cn_create::{key}", type="primary"):
-        return None, None
-    try:
-        target_id = new_patient_id()
-        db.collection(REPORTS).document(target_id).set({"name": name, "name_lower": key, "services": services,
-                                                         "created_at": firestore.SERVER_TIMESTAMP, "updated_at": firestore.SERVER_TIMESTAMP})
-        audit("clinical_record_created", target_id)
-        clear_participant_caches()
-        st.session_state["cn_preset"] = target_id
-    except Exception:
-        fail("The record couldn't be created. Please try again.", "Clinical notes record creation failed")
-        return None, None
-    st.rerun()
 
 
 def render_portal_retest(client_data: dict):
@@ -2604,25 +3001,28 @@ def _fp_entries_from_pdf(up, record_id: str):
     return entries or None
 
 
-def render_force_plate_upload():
-    """Clinician screen: add VALD ForceDecks tests to a patient's record (charts and cards), and set their re-test reminder."""
+def render_force_plate_upload(record_id: str = None, name: str = ""):
+    """Clinician screen: add VALD ForceDecks tests to a patient's record (charts and cards), and set their re-test reminder.
+    Given record_id (the patient workspace), it skips asking for the name."""
     st.caption("Export from VALD Hub: Profiles → the patient → Result Table → ForceDecks → choose the test type → tick the tests → "
-               "Export → Test Metrics. You can add several files at once. Only the numbers are kept, never sent to an AI. "
-               "The patient needs a portal record first.")
-    name = st.text_input("Patient full name", key="fp_name", max_chars=120)
-    key = patient_key(name)
-    if not key or not db:
-        return
-    try:
-        record_id, decided = choose_participant(key, f"fp_who::{key}", allow_new=False, label="Which patient is this?")
-    except Exception:
-        fail("Couldn't look up that name. Please try again.", "Force plate patient lookup failed")
-        return
-    if not decided:
+               "Export → Test Metrics. You can add several files at once. Only the numbers are kept, never sent to an AI.")
+    if not db:
         return
     if not record_id:
-        st.warning("There's no portal record with that name. Add the patient under \"Patient portal for any patient\" first.")
-        return
+        name = st.text_input("Patient full name", key="fp_name", max_chars=120)
+        key = patient_key(name)
+        if not key:
+            return
+        try:
+            record_id, decided = choose_participant(key, f"fp_who::{key}", allow_new=False, label="Which patient is this?")
+        except Exception:
+            fail("Couldn't look up that name. Please try again.", "Force plate patient lookup failed")
+            return
+        if not decided:
+            return
+        if not record_id:
+            st.warning("There's no record with that name. Start them with a New patient intake first.")
+            return
     csv_files = st.file_uploader("VALD Hub Test Metrics export (CSV)", type=["csv"], accept_multiple_files=True, key=f"fp_csv::{record_id}")
     up = None
     if PDF_READER_AVAILABLE and vald_hub:
@@ -4255,977 +4655,853 @@ if app_mode == "Clinician Dashboard" and clinician_gate():
     if _usage_lines:
         st.sidebar.caption("AI use for this participant (estimated at list prices):\n\n" + "\n\n".join(_usage_lines))
 
-    st.sidebar.subheader("Active Participant Queue")
-
-    if st.sidebar.button("🔄 Clear All Tests / New Patient", use_container_width=True,
-                         help="Empties this screen. A shared draft is kept, under 'Shared drafts'."):
-        _clear_report_screen()
-        st.rerun()
-
-    st.sidebar.markdown(f"**Tests Queued:** {len(st.session_state.participant_tests)}")
-    for half in report_drafts.HALVES:
-        items = [(i, t) for i, t in enumerate(st.session_state.participant_tests) if report_drafts.half_of(t["type"]) == half]
-        st.sidebar.markdown(f"**{half}:** {len(items) if items else 'none yet'}")
-        for idx, t in items:
-            c_card, c_rm = st.sidebar.columns([5, 1])
-            c_card.markdown(f"<div class='test-card'><b>{esc(t['type'])}</b></div>", unsafe_allow_html=True)
-            t.setdefault("uid", report_drafts.new_uid())
-            c_rm.button("✖", key=f"rm::{t['uid']}", on_click=_remove_test, args=(t["uid"],), help="Take this test out of the report")
-
-    with st.expander("🆕 New patient intake: details, health and consents, then choose what's next"):
+    keep_report_screen()
+    render_plan_requests_sidebar()
+    _nav = render_nav()
+    if _nav == NAV_PATIENT:
+        render_report_queue_sidebar()
+    if _nav == NAV_NEW:
         try:
             render_patient_intake()
         except Exception:  # a problem in the intake must never stop the rest of the dashboard loading
-            fail("The intake couldn't load. The rest of the dashboard is unaffected.", "Intake panel failed")
-    with st.expander("🧑‍⚕️ Patient portal for any patient: add or update contact details and exercises"):
-        render_portal_record_editor()
-    st.markdown('<div id="clinical-notes"></div>', unsafe_allow_html=True)
-    with st.expander("🗒️ Clinical notes: case history, treatment notes, patient details", key=NOTES_EXPANDER_KEY, on_change="rerun"):
-        if db:
-            try:
-                _staff = st.session_state.get("clinician_email") or ""
-                _notes_ai, _notes_ai_off = False, ""
-                if not NOTES_AI:
-                    _notes_ai_off = "they're switched off on the server (NOTES_AI=off)."
-                else:
-                    try:
-                        ai_settings(current_provider())
-                        _notes_ai = get_ai_client(current_provider()) is not None
-                        if not _notes_ai:
-                            _notes_ai_off = ("no AI service is set up on the server: AI_PROVIDER is 'gemini' but GEMINI_API_KEY isn't set. "
-                                             "Set AI_PROVIDER to gemini-vertex (with GEMINI_VERTEX_LOCATION) to use Gemini on Google Cloud.")
-                    except AIConfigError as e:
-                        _notes_ai_off = str(e)
-                    except ImportError:
-                        _notes_ai_off = "the software for the chosen AI service isn't installed on the server."
-                    except Exception:
-                        log.exception("Clinical notes AI set-up failed")
-                        _notes_ai_off = "the AI service couldn't be set up. The server logs say why."
-                clinical_notes.render_clinician(db, REPORTS, _staff or NOTES_DEFAULT_AUTHOR, fail, audit, _notes_pick_patient,
-                                                allowed=clinical_notes.can_see_notes(_staff, NOTES_USERS),
-                                                ai=(lambda prompt, json_mode=False: generate(prompt, json_mode=json_mode)) if _notes_ai else None,
-                                                ai_label=AI_PROVIDERS.get(current_provider(), ""), ai_off_reason=_notes_ai_off,
-                                                invite=send_portal_invite, notify=notify_care_plan_ready)
-            except Exception:  # a problem in the notes panel must never stop the rest of the dashboard loading
-                fail("The clinical notes couldn't load. The rest of the dashboard is unaffected.", "Clinical notes panel failed")
-        else:
-            st.info("Clinical notes need the database.")
-    with st.expander("📈 Force plate tests (VALD export): add them to a patient's record"):
-        render_force_plate_upload()
-    with st.expander("📅 Daily plans: who needs you, give a patient a plan, plan builder and library"):
-        if db:
-            try:
-                ai_ready = get_ai_client(current_provider()) is not None
-            except Exception:
-                ai_ready = False
-            try:
-                daily_plan.render_clinician(db, REPORTS, st.session_state.get("clinician_email") or "clinician", fail, _daily_plan_pick_patient,
-                                            ai=(lambda prompt, json_mode=False: generate(prompt, json_mode=json_mode)) if ai_ready else None,
-                                            ai_label=AI_PROVIDERS.get(current_provider(), ""))
-            except Exception:  # a problem in the daily plans panel must never stop the rest of the dashboard loading
-                fail("The daily plans panel couldn't load. The rest of the dashboard is unaffected.", "Daily plan clinician panel failed")
-        else:
-            st.info("Daily plans need the database.")
+            fail("The intake couldn't load. Please try again.", "Intake panel failed")
+    elif _nav == NAV_CLINIC:
+        render_clinic()
+    elif _nav == NAV_PATIENT:
+        _ws = render_patient_workspace()
+        if _ws:
+            with _ws["tabs"]["Longevity"]:
+                if longevity_ready(_ws["record_id"], _ws["profile"], _ws["details"]):
+                    render_draft_bar()
 
-    render_draft_bar()
+                    st.subheader("📋 Participant Metadata & Sign-in Email", anchor="longevity-report")
+                    col1, col2 = st.columns(2)
 
-    st.subheader("📋 Participant Metadata & Sign-in Email", anchor="longevity-report")
-    col1, col2 = st.columns(2)
+                    with col1:
+                        participant_name = st.text_input("Participant Full Name", placeholder="e.g. John Evans", key="p_name", max_chars=120,
+                                                     disabled=True, help="The patient open at the top of the screen. Change patient there.")
+                        age_years = st.number_input("Age (years)", min_value=0, max_value=120, value=None, step=1, key="p_age", placeholder="e.g. 48",
+                                                    help="Used to choose reference data. Please enter the age, not a date of birth.")
 
-    with col1:
-        participant_name = st.text_input("Participant Full Name", placeholder="e.g. John Evans", key="p_name", max_chars=120)
-        age_years = st.number_input("Age (years)", min_value=0, max_value=120, value=None, step=1, key="p_age", placeholder="e.g. 48",
-                                    help="Used to choose reference data. Please enter the age, not a date of birth.")
+                    with col2:
+                        assessment_date = st.date_input("Assessment Date", value=datetime.date.today(), key="p_date")
+                        patient_email = st.text_input(
+                            "Participant email (for signing in)", placeholder="name@example.com", key="p_email", max_chars=254,
+                            help="The participant signs in to their portal with a code sent to this email. Required for new participants. "
+                                 "For existing participants, leave blank to keep the email on record.",
+                        )
 
-    with col2:
-        assessment_date = st.date_input("Assessment Date", value=datetime.date.today(), key="p_date")
-        patient_email = st.text_input(
-            "Participant email (for signing in)", placeholder="name@example.com", key="p_email", max_chars=254,
-            help="The participant signs in to their portal with a code sent to this email. Required for new participants. "
-                 "For existing participants, leave blank to keep the email on record.",
-        )
+                    col_sex, col_height = st.columns(2)
+                    with col_sex:
+                        sex_choice = st.selectbox("Sex", ["Not stated", "Male", "Female"], key="p_sex",
+                                                  help="Chooses which reference data the results are compared with. Without it, only comparisons that need no sex can be made.")
+                    with col_height:
+                        height_cm = st.number_input("Height (cm)", min_value=0.0, max_value=250.0, value=None, step=0.5, key="p_height", placeholder="e.g. 175")
+                    age_gender = ", ".join(x for x in (f"{int(age_years)} years" if age_years else "", sex_choice.lower() if sex_choice and sex_choice != "Not stated" else "") if x)
 
-    col_sex, col_height = st.columns(2)
-    with col_sex:
-        sex_choice = st.selectbox("Sex", ["Not stated", "Male", "Female"], key="p_sex",
-                                  help="Chooses which reference data the results are compared with. Without it, only comparisons that need no sex can be made.")
-    with col_height:
-        height_cm = st.number_input("Height (cm)", min_value=0.0, max_value=250.0, value=None, step=0.5, key="p_height", placeholder="e.g. 175")
-    age_gender = ", ".join(x for x in (f"{int(age_years)} years" if age_years else "", sex_choice.lower() if sex_choice and sex_choice != "Not stated" else "") if x)
+                    body_mass_height = st.text_input("Body Mass / Height / BMI", placeholder="e.g. 78 kg / 175 cm / 25.4", key="p_bm", max_chars=120)
 
-    body_mass_height = st.text_input("Body Mass / Height / BMI", placeholder="e.g. 78 kg / 175 cm / 25.4", key="p_bm", max_chars=120)
+                    # --- EXISTING PROFILE & LONGITUDINAL HISTORY CHECK (cached for 60s) ---
+                    c_key = patient_key(participant_name)
+                    if participant_name and not c_key:
+                        st.warning("This name can't be used as a record key (it must not contain '/' and must be under 200 characters).")
 
-    # --- EXISTING PROFILE & LONGITUDINAL HISTORY CHECK (cached for 60s) ---
-    c_key = patient_key(participant_name)
-    if participant_name and not c_key:
-        st.warning("This name can't be used as a record key (it must not contain '/' and must be under 200 characters).")
-
-    existing_profile = False
-    existing_info = None
-    previous_scan = None
-    record_id = None            # the record this report will be published to; None = a new participant
-    identity_chosen = True      # False while the clinician still has to say which person this is
-    lookup_failed = False
-    same_name_count = 0
-    who_key = f"who::{c_key}"
-    if c_key and db:
-        try:
-            same_name_count = len(participant_ids(c_key))
-            if same_name_count:
-                st.warning(
-                    ("A participant with this name is already on record." if same_name_count == 1
-                     else f"{same_name_count} participants with this name are already on record.")
-                    + " Choose the same person (check the age, sex and last scan), or create a new record if this is someone else. "
-                    "Whoever signs in with the record's email will see the report."
-                )
-            record_id, identity_chosen = choose_participant(c_key, who_key, allow_new=True, label="Which participant is this?")
-            if record_id:
-                existing_info, previous_scan = lookup_history(record_id)
-            existing_profile = existing_info is not None
-            if previous_scan:
-                st.markdown(
-                    f"""
+                    existing_profile = False
+                    existing_info = None
+                    previous_scan = None
+                    record_id = None            # the record this report will be published to; None = a new participant
+                    identity_chosen = True      # False while the clinician still has to say which person this is
+                    lookup_failed = False
+                    same_name_count = 0
+                    who_key = f"who::{c_key}"
+                    if c_key and db:
+                        try:
+                            same_name_count = len(participant_ids(c_key))
+                            if same_name_count:
+                                st.warning(
+                                    ("A participant with this name is already on record." if same_name_count == 1
+                                     else f"{same_name_count} participants with this name are already on record.")
+                                    + " Choose the same person (check the age, sex and last scan), or create a new record if this is someone else. "
+                                    "Whoever signs in with the record's email will see the report."
+                                )
+                            record_id, identity_chosen = choose_participant(c_key, who_key, allow_new=True, label="Which participant is this?")
+                            if record_id:
+                                existing_info, previous_scan = lookup_history(record_id)
+                            existing_profile = existing_info is not None
+                            if previous_scan:
+                                st.markdown(
+                                    f"""
                     <div class='history-box'>
                         <b>📈 Longitudinal History Detected:</b> Found previous assessment on <b>{esc(previous_scan.get('assessment_date'))}</b> with {esc(previous_scan.get('tests_count'))} test(s) on file. Comparative progress analysis will be integrated into the synthesis.
                     </div>
                     """,
-                    unsafe_allow_html=True
-                )
-            if existing_profile:
-                if previous_scan:
-                    st.caption(
-                        f"Publishing adds a scan to this record. Its previous scan recorded: age/gender \"{previous_scan.get('age_gender') or 'not specified'}\", "
-                        f"body metrics \"{previous_scan.get('body_mass_height') or 'not specified'}\"."
-                    )
-                if not existing_info.get("has_email"):
-                    st.warning("This participant has no email on record, so they can't sign in yet. Enter their email above.")
-            elif same_name_count and identity_chosen:
-                st.info("A new record will be created for this person.")
-        except Exception:
-            lookup_failed = True
-            log.exception("History lookup failed")
-            st.warning("Could not check for existing records with this name, so publishing is paused until the check works. Please try again.")
-
-    st.divider()
-
-    half = st.radio("Which half of the report are you adding to?", report_drafts.HALVES, horizontal=True, key="rb_half",
-                    help="Health checks: Tanita, ECG, spirometry, AGE Reader and the rest. Force plates: the VALD tests. "
-                         "With a shared draft open, each half can be done on a different device.")
-    if half == report_drafts.FORCE_PLATES:
-        with st.expander("📈 Fill the force plate boxes from a VALD export (CSV)", expanded=True):
-            render_force_plate_csv_fill(participant_name)
-        st.caption("Or add one force plate test at a time, from a VALD PDF or by hand:")
-    assessment_type = st.selectbox("Select Diagnostic Assessment Type", [a for a in ASSESSMENTS if report_drafts.half_of(a) == half])
-
-    st.subheader(f"📊 Input Data: {assessment_type}")
-
-    uploaded_pdf = st.file_uploader(
-        f"📎 Upload Official {assessment_type} PDF Report (Attached for Clinical Review)",
-        type=["pdf"],
-        key=f"pdf_{assessment_type}"
-    )
-
-    st.caption(pdf_privacy_note())
-    if FILE_SHARING_ON:
-        st.caption("If you tick this report for sharing (under 'Device reports to share', before you publish), it is also stored privately and shown only to the participant.")
-    pdf_bytes_content = None
-    pdf_filename_str = None
-
-    if uploaded_pdf is not None:
-        data = uploaded_pdf.getvalue()
-        if len(data) > MAX_PDF_BYTES:
-            st.error(f"PDF is too large ({len(data) / 1024 / 1024:.1f} MB). Maximum is {MAX_PDF_BYTES // 1024 // 1024} MB.")
-        elif not data.startswith(b"%PDF-"):
-            st.error("That file doesn't look like a valid PDF.")
-        else:
-            pdf_bytes_content = data
-            pdf_filename_str = os.path.basename(uploaded_pdf.name)[:150]
-            st.success(f"PDF Loaded Successfully: {pdf_filename_str} ({len(data) / 1024:.1f} KB)")
-
-    spec = ASSESSMENTS[assessment_type]
-
-    # --- AUTO-FILL THE MEASUREMENT BOXES FROM THE PDF (clinician must still check them) ---
-    autofill_done = st.session_state.setdefault("autofill_done", {})
-    autofill_unverified = st.session_state.setdefault("autofill_unverified", {})
-    pdf_sig = hashlib.sha256(pdf_bytes_content).hexdigest()[:16] if pdf_bytes_content else None
-
-    reader_views = st.session_state.setdefault("reader_view", {})
-    if pdf_sig:
-        if st.button("🔄 Re-read values from the PDF", key=f"reread_{assessment_type}"):
-            autofill_done.pop(assessment_type, None)
-            reader_views.pop(assessment_type, None)
-        if autofill_done.get(assessment_type) != pdf_sig:
-            fields = assessment_fields(spec)
-            attempt = None
-            if PDF_READER_AVAILABLE:
-                with st.spinner("Reading the PDF..."):
-                    attempt = try_pdf_reader(pdf_bytes_content, assessment_type)
-            if attempt:
-                reader_views[assessment_type] = {"sig": pdf_sig, "result": attempt["result"]}
-            if attempt and attempt["mismatch"]:
-                # the PDF belongs to a different assessment: fill nothing, and say so below
-                autofill_done[assessment_type] = pdf_sig
-                autofill_unverified.pop(assessment_type, None)
-                st.session_state.pop(f"raw::autofill::{assessment_type}", None)
-            elif attempt and attempt["found"] is not None:
-                found = attempt["found"]
-                st.session_state[f"raw::autofill::{assessment_type}"] = {"by": attempt["by"], "read": dict(found)}
-                # Replace the boxes with what the report shows (blank where it shows nothing), so old values never linger.
-                for label, _example, payload_key in fields:
-                    st.session_state[f"in::{assessment_type}::{label}"] = found.get(payload_key, "")
-                autofill_done[assessment_type] = pdf_sig
-                if found:
-                    autofill_unverified[assessment_type] = pdf_sig
-                else:
-                    autofill_unverified.pop(assessment_type, None)
-            elif gemini_ready():
-                # the app's own reader could not read this PDF: the AI reads it, as before
-                try:
-                    with st.spinner("Reading the measurements from the PDF..."):
-                        found = extract_metrics_from_pdf(assessment_type, fields, pdf_bytes_content)
-                    st.session_state[f"raw::autofill::{assessment_type}"] = {"by": AI_PROVIDERS.get(current_provider(), current_provider()), "read": dict(found)}
-                    # Replace the boxes with what the PDF shows (blank where it shows nothing), so old values never linger.
-                    for label, _example, payload_key in fields:
-                        st.session_state[f"in::{assessment_type}::{label}"] = found.get(payload_key, "")
-                    autofill_done[assessment_type] = pdf_sig
-                    if found:
-                        autofill_unverified[assessment_type] = pdf_sig
-                    else:
-                        autofill_unverified.pop(assessment_type, None)
-                        st.warning("No measurements could be read from this PDF. Please enter them by hand.")
-                except PdfAttachError as e:
-                    autofill_done[assessment_type] = pdf_sig  # don't retry on every rerun; use the Re-read button
-                    st.warning(f"{e} You can enter the measurements by hand.")
-                except Exception:
-                    autofill_done[assessment_type] = pdf_sig
-                    fail("Couldn't read the measurements from the PDF. Please enter them by hand.", "PDF auto-fill failed", ai=True)
-        view = reader_views.get(assessment_type)
-        if view and view["sig"] == pdf_sig:
-            show_reader_result(view["result"], assessment_type)
-            show_demographic_hints(age_years, sex_choice, height_cm)
-
-    needs_verification = bool(pdf_sig) and autofill_unverified.get(assessment_type) == pdf_sig
-    if needs_verification:
-        st.info("✅ Values below were filled in automatically from the PDF. Check each one against the report and correct anything that is wrong or missing before adding.")
-
-    test_payload_data = {}
-    for col, fields in zip(st.columns(len(spec["columns"])), spec["columns"]):
-        with col:
-            for label, example, payload_key in fields:
-                test_payload_data[payload_key] = st.text_input(label, value="", placeholder=f"e.g. {example}", key=f"in::{assessment_type}::{label}", max_chars=200)
-    for label, example, payload_key in spec.get("full_width", []):
-        test_payload_data[payload_key] = st.text_input(label, value="", placeholder=f"e.g. {example}", key=f"in::{assessment_type}::{label}", max_chars=200)
-    if spec.get("guide"):
-        st.markdown(spec["guide"])
-
-    values_checked = True
-    if needs_verification:
-        values_checked = st.checkbox(
-            "I have checked these values against the PDF report",
-            key=f"verified::{assessment_type}::{pdf_sig}",
-        )
-
-    if st.button("➕ Add Assessment to Participant Profile", use_container_width=True):
-        if not participant_name:
-            st.warning("Please enter the participant's name before adding assessments.")
-        elif not values_checked:
-            st.warning("Please tick the box to confirm you have checked the automatically filled values against the PDF.")
-        elif not any((v or "").strip() for v in test_payload_data.values()):
-            st.warning("Please enter at least one measurement before adding this assessment. Blank fields are left out of the report.")
-        else:
-            kept_values = {k: (v or "").strip() for k, v in test_payload_data.items()}
-            read_back = st.session_state.get(f"raw::autofill::{assessment_type}")
-            if read_back and autofill_done.get(assessment_type) == pdf_sig:
-                st.session_state.setdefault("autofill_log", []).append(
-                    {"type": assessment_type, "by": read_back["by"], "read": read_back["read"], "kept": kept_values}
-                )
-            new_test = {
-                "uid": report_drafts.new_uid(),
-                "type": assessment_type,
-                "data": kept_values,
-                "pdf_filename": pdf_filename_str,
-                "pdf_bytes": pdf_bytes_content,
-                "added_by": st.session_state.get("clinician_email") or "clinician",
-            }
-            view = reader_views.get(assessment_type)
-            if read_back and read_back["by"].startswith("PDF reader") and autofill_done.get(assessment_type) == pdf_sig:
-                # the app's own reader supplied these values and you checked them, so the AI is not sent this PDF when drafting
-                new_test["from_reader"] = True
-                if view and view["sig"] == pdf_sig and view["result"].status == "ok":
-                    new_test["extra"] = {k: v.display for k, v in view["result"].values.items()}
-                    new_test["printed_ranges"] = list(view["result"].printed_ranges)
-            st.session_state.participant_tests.append(new_test)
-            autofill_unverified.pop(assessment_type, None)
-            draft_save()
-            st.success(f"Successfully added {assessment_type} to {participant_name}'s profile!")
-            st.rerun()
-
-    st.divider()
-
-    comparisons_all = compute_comparisons(st.session_state.participant_tests, age_years, sex_choice, height_cm)
-    excluded = list(st.session_state.get("cmp_excluded") or [])
-    # in dashboard mode the report is built from all the comparisons and the left-out list is applied to its tiles; in classic mode it is applied here
-    comparisons = comparisons_all if REPORT_MODE == "dashboard" else [c for c in comparisons_all if c["key"] not in excluded]
-    report_note = clean_note(st.session_state.get("cmp_note", ""))
-    report_note_by = clean_note(st.session_state.get("cmp_note_by", ""), 60, single_line=True)
-    dash_lib, dash_tiles, dash_all = None, [], []
-
-    if REPORT_MODE == "classic":
-        # ==========================================
-        # MODULAR CLINICAL GENERATION ENGINES
-        # ==========================================
-        st.subheader("🧩 Expert Clinical Review & Synthesis Engine")
-        st.markdown("Compile, review, and refine clinical evaluations by physiological domain.")
-        st.caption(
-            "If a draft flags something to check, a bold red box appears under the text box, and the note is marked in the text "
-            "with a warning sign. Notes are removed from the participant's report, and you cannot publish until each one is "
-            "resolved and its whole line deleted."
-        )
-
-        for mod in MODULES:
-            with st.container():
-                st.markdown(mod["heading"])
-                mod_tests = [t for t in st.session_state.participant_tests if mod["match"](t["type"])]
-
-                if st.button(mod["button"], use_container_width=True, key=mod["button_key"]):
-                    if not participant_name:
-                        st.warning("Please enter participant name.")
-                    elif not mod_tests:
-                        st.info(mod["empty_msg"])
-                    elif gemini_ready():
-                        drafted = False
-                        with st.spinner(mod["spinner"]):
-                            file_refs = []
-                            try:
-                                context_str = f"Participant details (age/sex only; identity withheld): {redact_for_ai(age_gender)}\n"
-                                for t in mod_tests:
-                                    context_str += test_context_line(t)
-                                if NORMS_AVAILABLE:
-                                    context_str += norms.comparison_context(comparisons, {t["type"] for t in mod_tests})
-                                file_refs = upload_pdfs([t for t in mod_tests if not t.get("from_reader")])
-                                prompt = build_module_prompt(mod, context_str)
-                                store_draft(mod["state_key"], tidy_check_notes(strip_code_fences(generate([*file_refs, prompt]))))
-                                drafted = True
-                            except PdfAttachError as e:
-                                st.error(str(e))
-                            except Exception:
-                                fail("Drafting failed. Please try again.", f"Generation error in {mod['button_key']}", ai=True)
-                            finally:
-                                delete_uploaded(file_refs)
-                        if drafted:
-                            st.rerun()
-
-                st.text_area(mod["edit_label"], height=180, key=mod["state_key"])
-                show_check_notes(st.session_state.get(mod["state_key"], ""))
-
-            st.divider()
-
-        # Module 4: Master Synthesis & Plain English Breakdown
-        with st.container():
-            st.subheader("🎯 Module 4: Master Synthesis & Longitudinal Progress Analysis")
-            st.markdown("Synthesize all modules, evaluate historical progress deltas against previous scans, and generate patient-friendly coaching guides.")
-
-            col_gen1, col_gen2 = st.columns(2)
-            with col_gen1:
-                if st.button("✨ Draft Master Executive Synthesis & Delta Analysis", use_container_width=True, key="btn_master"):
-                    if not any(st.session_state[k].strip() for k in ("ta_mod1", "ta_mod2", "ta_mod3")):
-                        st.warning("Please draft at least one module review first.")
-                    elif any(has_unresolved_notes(st.session_state[k]) for k in ("ta_mod1", "ta_mod2", "ta_mod3")):
-                        st.warning("Please resolve and delete the CHECK notes in the module reviews before drafting the summary.")
-                    elif gemini_ready():
-                        drafted = False
-                        with st.spinner("Synthesizing master executive review and tracking longitudinal progress..."):
-                            try:
-                                history_context = ""
-                                if previous_scan:
-                                    history_context = (
-                                        f"\n\nPREVIOUS SCAN HISTORY (Date: {previous_scan.get('assessment_date')}):\n"
-                                        f"Previous Metrics / Summary: {json.dumps(for_history(strip_pdf_payloads(previous_scan.get('tests', []))), default=str)}\n"
-                                        f"Previous Master Summary: {previous_scan.get('master_html', 'None')}\n"
-                                    )
-
-                                master_prompt = build_master_prompt(
-                                    history_context,
-                                    {k: st.session_state[k] for k in ("ta_mod1", "ta_mod2", "ta_mod3")},
+                                    unsafe_allow_html=True
                                 )
-                                store_draft("ta_master", tidy_check_notes(strip_code_fences(generate(master_prompt))))
-                                drafted = True
-                            except Exception:
-                                fail("Drafting failed. Please try again.", "Generation error in master synthesis", ai=True)
-                        if drafted:
-                            st.rerun()
+                            if existing_profile:
+                                if previous_scan:
+                                    st.caption(
+                                        f"Publishing adds a scan to this record. Its previous scan recorded: age/gender \"{previous_scan.get('age_gender') or 'not specified'}\", "
+                                        f"body metrics \"{previous_scan.get('body_mass_height') or 'not specified'}\"."
+                                    )
+                                if not existing_info.get("has_email"):
+                                    st.warning("This participant has no email on record, so they can't sign in yet. Enter their email above.")
+                            elif same_name_count and identity_chosen:
+                                st.info("A new record will be created for this person.")
+                        except Exception:
+                            lookup_failed = True
+                            log.exception("History lookup failed")
+                            st.warning("Could not check for existing records with this name, so publishing is paused until the check works. Please try again.")
 
-            with col_gen2:
-                if st.button("🗣️ Draft Plain English Patient Breakdown", use_container_width=True, key="btn_pe"):
-                    if not st.session_state.ta_master.strip():
-                        st.warning("Please generate the Master Executive Synthesis first.")
-                    elif has_unresolved_notes(st.session_state.ta_master):
-                        st.warning("Please resolve and delete the CHECK notes in the master summary first.")
-                    elif gemini_ready():
-                        drafted = False
-                        with st.spinner("Drafting plain English coaching guide..."):
-                            try:
-                                pe_prompt = build_plain_english_prompt(st.session_state.ta_master)
-                                store_draft("ta_pe", tidy_check_notes(strip_code_fences(generate(pe_prompt))))
-                                drafted = True
-                            except Exception:
-                                fail("Drafting failed. Please try again.", "Generation error in plain English breakdown", ai=True)
-                        if drafted:
-                            st.rerun()
+                    st.divider()
 
-            st.text_area("Edit Master Executive Synthesis (HTML)", height=220, key="ta_master")
-            show_check_notes(st.session_state.get("ta_master", ""))
-            st.text_area("Edit Plain English Breakdown (HTML)", height=220, key="ta_pe")
-            show_check_notes(st.session_state.get("ta_pe", ""))
+                    half = st.radio("Which half of the report are you adding to?", report_drafts.HALVES, horizontal=True, key="rb_half",
+                                    help="Health checks: Tanita, ECG, spirometry, AGE Reader and the rest. Force plates: the VALD tests. "
+                                         "With a shared draft open, each half can be done on a different device.")
+                    if half == report_drafts.FORCE_PLATES:
+                        with st.expander("📈 Fill the force plate boxes from a VALD export (CSV)", expanded=True):
+                            render_force_plate_csv_fill(participant_name)
+                        st.caption("Or add one force plate test at a time, from a VALD PDF or by hand:")
+                    assessment_type = st.selectbox("Select Diagnostic Assessment Type", [a for a in ASSESSMENTS if report_drafts.half_of(a) == half])
 
-    st.divider()
+                    st.subheader(f"📊 Input Data: {assessment_type}")
 
-    # ==========================================
-    # BESPOKE PLAN PRICES (the plans themselves are requested by participants and written by you: see "Plan requests" below)
-    # ==========================================
-    st.subheader("💷 Bespoke plan price")
-    st.markdown(
-        f"Participants can request a 60-day bespoke plan from their portal at this price. You write each plan yourself "
-        f"after payment, within {PLAN_TURNAROUND_DAYS} working days (see **Plan requests** at the bottom of this page)."
-    )
+                    uploaded_pdf = st.file_uploader(
+                        f"📎 Upload Official {assessment_type} PDF Report (Attached for Clinical Review)",
+                        type=["pdf"],
+                        key=f"pdf_{assessment_type}"
+                    )
 
-    price_inputs = {}
-    for col, tier in zip(st.columns(3), TIERS):
-        with col:
-            price_inputs[tier] = st.text_input(f"{tier}-Day Plan Price (£)", value=TIER_INFO[tier]["default_price"], key=f"p_{tier}", max_chars=10)
-    prices = {tier: parse_price(v) for tier, v in price_inputs.items()}
-    bad_prices = [tier for tier, p in prices.items() if p is None]
-    if bad_prices:
-        st.warning(f"Invalid price for the {', '.join(bad_prices)}-day plan(s). Enter an amount between £0.50 and £10,000.")
-    if existing_info:
-        stored_prices = {t: parse_price(existing_info.get(f"price_{t}")) for t in TIERS}
-        if any(stored_prices[t] is not None and stored_prices[t] != prices[t] for t in TIERS):
-            st.warning(
-                "Stored prices for this participant: "
-                + ", ".join(f"{t}-day £{fmt_price(stored_prices[t])}" for t in TIERS)
-                + ". Publishing will replace them with the prices entered above."
-            )
+                    st.caption(pdf_privacy_note())
+                    if FILE_SHARING_ON:
+                        st.caption("If you tick this report for sharing (under 'Device reports to share', before you publish), it is also stored privately and shown only to the participant.")
+                    pdf_bytes_content = None
+                    pdf_filename_str = None
 
-    st.divider()
+                    if uploaded_pdf is not None:
+                        data = uploaded_pdf.getvalue()
+                        if len(data) > MAX_PDF_BYTES:
+                            st.error(f"PDF is too large ({len(data) / 1024 / 1024:.1f} MB). Maximum is {MAX_PDF_BYTES // 1024 // 1024} MB.")
+                        elif not data.startswith(b"%PDF-"):
+                            st.error("That file doesn't look like a valid PDF.")
+                        else:
+                            pdf_bytes_content = data
+                            pdf_filename_str = os.path.basename(uploaded_pdf.name)[:150]
+                            st.success(f"PDF Loaded Successfully: {pdf_filename_str} ({len(data) / 1024:.1f} KB)")
 
-    # --- THE DASHBOARD THE PARTICIPANT WILL SEE ---
-    if REPORT_MODE == "dashboard":
-        st.markdown("#### 📊 The participant's dashboard")
-        if not NORMS_AVAILABLE:
-            st.error("The dashboard code is not installed on this server (the norms folder is missing), so no report can be built.")
-        else:
-            dash_lib = dashboard_library()
-            approvals = approval_hashes()
-            for problem in dash_lib.errors:
-                st.error(problem)
-            n_approved = sum(1 for r in dash_lib.rows if norms.dashboard.approval_status(r, approvals) in ("file", "approved"))
-            with st.expander(f"Wording library check: {len(dash_lib.errors)} problems, {len(dash_lib.warnings)} suggestions, {n_approved} of {len(dash_lib.rows)} results approved"):
-                st.caption("The words on the participant's page come from norms/measures.csv and norms/summary.csv. To change a word, edit those files in Excel or Google Sheets, save as CSV UTF-8, "
-                           "and upload them. A result is only shown to participants once you approve it in the box below. See DASHBOARD.md.")
-                for problem in dash_lib.warnings:
-                    st.caption(problem)
-                if not dash_lib.problems:
-                    st.caption("No problems found.")
-            who = (st.session_state.get("clinician_email") or "").strip()
-            status_words = {"file": "approved (in the file)", "approved": "✅ approved", "changed": "⚠️ the wording changed since you approved it: approve it again",
-                            "incomplete": "not finished: some words are missing in measures.csv", "error": "has an error: see the problems above", "none": "not approved yet"}
-            with st.expander("✅ Approve the wording (read each one, then approve)", expanded=n_approved == 0):
-                st.caption("Nothing reaches a participant until you approve it here. Your name and the date are recorded. If a word is changed in measures.csv later, that result "
-                           "needs approving again. Approve only what you would be happy to say to a patient.")
-                if not who:
-                    st.text_input("Your name (recorded with each approval)", key="wording_approver", max_chars=80)
-                    who = (st.session_state.get("wording_approver") or "").strip()
-                records = load_wording_approvals()
-                todo = []
-                for row in sorted(dash_lib.rows, key=lambda r: (r.order, r.key)):
-                    status = norms.dashboard.approval_status(row, approvals)
-                    with st.container():
-                        st.markdown(f"**{row.title}** · {status_words[status]}")
-                        st.caption(row.what_it_is)
-                        if row.key in dash_lib.overridden:
-                            st.caption(f"✏️ Edited in the app by {dash_lib.overridden[row.key].get('updated_by', 'a clinician')}.")
-                        for light_name, head, text, do in norms.dashboard.wording_for_review(row):
-                            st.markdown(f"*{light_name}:* **{head}** {text} **What to do:** {do}")
-                        if status == "approved" and (records.get(row.key) or {}).get("approved_by"):
-                            st.caption(f"Approved by {records[row.key]['approved_by']}.")
-                        if status in ("none", "changed"):
-                            todo.append(row)
-                            if st.button(f"✅ Approve: {row.title}", key=f"appr_{row.key}"):
-                                if not who:
-                                    st.warning("Enter your name above first, so the approval can be recorded.")
-                                elif approve_wording(row.key, row.hash, row.title, who):
-                                    st.rerun()
+                    spec = ASSESSMENTS[assessment_type]
+
+                    # --- AUTO-FILL THE MEASUREMENT BOXES FROM THE PDF (clinician must still check them) ---
+                    autofill_done = st.session_state.setdefault("autofill_done", {})
+                    autofill_unverified = st.session_state.setdefault("autofill_unverified", {})
+                    pdf_sig = hashlib.sha256(pdf_bytes_content).hexdigest()[:16] if pdf_bytes_content else None
+
+                    reader_views = st.session_state.setdefault("reader_view", {})
+                    if pdf_sig:
+                        if st.button("🔄 Re-read values from the PDF", key=f"reread_{assessment_type}"):
+                            autofill_done.pop(assessment_type, None)
+                            reader_views.pop(assessment_type, None)
+                        if autofill_done.get(assessment_type) != pdf_sig:
+                            fields = assessment_fields(spec)
+                            attempt = None
+                            if PDF_READER_AVAILABLE:
+                                with st.spinner("Reading the PDF..."):
+                                    attempt = try_pdf_reader(pdf_bytes_content, assessment_type)
+                            if attempt:
+                                reader_views[assessment_type] = {"sig": pdf_sig, "result": attempt["result"]}
+                            if attempt and attempt["mismatch"]:
+                                # the PDF belongs to a different assessment: fill nothing, and say so below
+                                autofill_done[assessment_type] = pdf_sig
+                                autofill_unverified.pop(assessment_type, None)
+                                st.session_state.pop(f"raw::autofill::{assessment_type}", None)
+                            elif attempt and attempt["found"] is not None:
+                                found = attempt["found"]
+                                st.session_state[f"raw::autofill::{assessment_type}"] = {"by": attempt["by"], "read": dict(found)}
+                                # Replace the boxes with what the report shows (blank where it shows nothing), so old values never linger.
+                                for label, _example, payload_key in fields:
+                                    st.session_state[f"in::{assessment_type}::{label}"] = found.get(payload_key, "")
+                                autofill_done[assessment_type] = pdf_sig
+                                if found:
+                                    autofill_unverified[assessment_type] = pdf_sig
                                 else:
-                                    st.error("The approval could not be saved. Please try again.")
-                        elif status == "approved":
-                            if st.button(f"↩ Withdraw approval: {row.title}", key=f"wdr_{row.key}"):
-                                if withdraw_wording(row.key, who or "clinician"):
-                                    st.rerun()
-                        st.divider()
-                if todo:
-                    st.checkbox("I have read all of the wording above and I approve it", key="appr_all_read")
-                    if st.button("✅ Approve all the finished wording above", key="appr_all"):
-                        if not st.session_state.get("appr_all_read"):
-                            st.warning("Please tick the box to say you have read it all first.")
-                        elif not who:
-                            st.warning("Enter your name above first, so the approvals can be recorded.")
+                                    autofill_unverified.pop(assessment_type, None)
+                            elif gemini_ready():
+                                # the app's own reader could not read this PDF: the AI reads it, as before
+                                try:
+                                    with st.spinner("Reading the measurements from the PDF..."):
+                                        found = extract_metrics_from_pdf(assessment_type, fields, pdf_bytes_content)
+                                    st.session_state[f"raw::autofill::{assessment_type}"] = {"by": AI_PROVIDERS.get(current_provider(), current_provider()), "read": dict(found)}
+                                    # Replace the boxes with what the PDF shows (blank where it shows nothing), so old values never linger.
+                                    for label, _example, payload_key in fields:
+                                        st.session_state[f"in::{assessment_type}::{label}"] = found.get(payload_key, "")
+                                    autofill_done[assessment_type] = pdf_sig
+                                    if found:
+                                        autofill_unverified[assessment_type] = pdf_sig
+                                    else:
+                                        autofill_unverified.pop(assessment_type, None)
+                                        st.warning("No measurements could be read from this PDF. Please enter them by hand.")
+                                except PdfAttachError as e:
+                                    autofill_done[assessment_type] = pdf_sig  # don't retry on every rerun; use the Re-read button
+                                    st.warning(f"{e} You can enter the measurements by hand.")
+                                except Exception:
+                                    autofill_done[assessment_type] = pdf_sig
+                                    fail("Couldn't read the measurements from the PDF. Please enter them by hand.", "PDF auto-fill failed", ai=True)
+                        view = reader_views.get(assessment_type)
+                        if view and view["sig"] == pdf_sig:
+                            show_reader_result(view["result"], assessment_type)
+                            show_demographic_hints(age_years, sex_choice, height_cm)
+
+                    needs_verification = bool(pdf_sig) and autofill_unverified.get(assessment_type) == pdf_sig
+                    if needs_verification:
+                        st.info("✅ Values below were filled in automatically from the PDF. Check each one against the report and correct anything that is wrong or missing before adding.")
+
+                    test_payload_data = {}
+                    for col, fields in zip(st.columns(len(spec["columns"])), spec["columns"]):
+                        with col:
+                            for label, example, payload_key in fields:
+                                test_payload_data[payload_key] = st.text_input(label, value="", placeholder=f"e.g. {example}", key=f"in::{assessment_type}::{label}", max_chars=200)
+                    for label, example, payload_key in spec.get("full_width", []):
+                        test_payload_data[payload_key] = st.text_input(label, value="", placeholder=f"e.g. {example}", key=f"in::{assessment_type}::{label}", max_chars=200)
+                    if spec.get("guide"):
+                        st.markdown(spec["guide"])
+
+                    values_checked = True
+                    if needs_verification:
+                        values_checked = st.checkbox(
+                            "I have checked these values against the PDF report",
+                            key=f"verified::{assessment_type}::{pdf_sig}",
+                        )
+
+                    if st.button("➕ Add Assessment to Participant Profile", use_container_width=True):
+                        if not participant_name:
+                            st.warning("Please enter the participant's name before adding assessments.")
+                        elif not values_checked:
+                            st.warning("Please tick the box to confirm you have checked the automatically filled values against the PDF.")
+                        elif not any((v or "").strip() for v in test_payload_data.values()):
+                            st.warning("Please enter at least one measurement before adding this assessment. Blank fields are left out of the report.")
                         else:
-                            saved = [approve_wording(r.key, r.hash, r.title, who) for r in todo]
-                            if all(saved):
-                                st.rerun()
-                            st.error("Some approvals could not be saved. Please try again.")
-            with st.expander("✏️ Edit the wording (only you)"):
-                if not can_edit_wording():
-                    st.info(f"Editing the wording is switched off for this account. You are signed in as {st.session_state.get('clinician_email') or 'no Google account'}. "
-                            "To switch it on, add a setting called WORDING_EDITORS to the Cloud Run service, with your Google email as its value (see DASHBOARD.md).")
-                else:
-                    if st.session_state.pop("ed_reset", None):
-                        for k in [k for k in st.session_state if str(k).startswith("ed::")]:
-                            st.session_state.pop(k, None)
-                    if st.session_state.get("ed_notice"):
-                        st.success(st.session_state.pop("ed_notice"))
-                    st.caption("Change any of the words a participant reads. The ranges and the rules that decide the lights stay as they are. A result you edit goes back to draft "
-                               "until you approve it again. Reports you have already published do not change.")
-                    by_key = {r.key: r for r in dash_lib.rows}
-                    order = [r.key for r in sorted(dash_lib.rows, key=lambda r: (r.order, r.key))]
-                    pick = st.selectbox("Result to edit", order, format_func=lambda k: by_key[k].title, key="ed_pick")
-                    row = by_key[pick]
-                    now = norms.dashboard.effective_fields(row)
-                    lights = {"info": ("info",), "range": ("green", "amber", "red"), "composite": ("green", "amber", "red")}.get(row.rule, ("green", "amber", "red", "low", "info"))
-                    cols = ["title", "what_it_is"] + (["facts"] if row.rule in ("range", "info") else []) + ["book"] + [f"{lt}_{f}" for lt in lights for f in norms.dashboard.TEXT_FIELDS]
-                    if pick in dash_lib.overridden:
-                        ov = dash_lib.overridden[pick]
-                        st.caption(f"✏️ Edited in the app by {ov.get('updated_by', 'a clinician')}. Only the words you changed differ from the file.")
-                        if ov.get("base_hash") and ov["base_hash"] != dash_lib.file_hash.get(pick):
-                            st.caption("measures.csv has also been changed since this edit. Your edited words are used, and the rest follow the file.")
-                    typed = {}
-                    for col in cols:
-                        label = norms.dashboard.COLUMN_LABELS[col]
-                        limit = norms.dashboard.FIELD_LIMITS.get(col) or norms.dashboard.FIELD_LIMITS.get(col.split("_", 1)[-1], 400)
-                        if col in ("title", "book") or col.endswith("_headline"):
-                            typed[col] = st.text_input(label, value=now[col], key=f"ed::{pick}::{col}", max_chars=limit)
-                        else:
-                            typed[col] = st.text_area(label, value=now[col], key=f"ed::{pick}::{col}", max_chars=limit, height=90)
-                    save_clicked = st.button("💾 Save the wording", key="ed_save")
-                    revert_clicked = pick in dash_lib.overridden and st.button("↩ Revert to the file's wording", key="ed_revert")
-                    full = {**now, **{c: norms.dashboard.clean_field(c, v) for c, v in typed.items()}}
-                    if save_clicked:
-                        errors, warnings = norms.dashboard.check_edit(dash_lib, pick, full)
-                        for e in errors:
-                            st.error(e)
-                        for w in warnings:
-                            st.caption(w)
-                        if not errors:
-                            diff = norms.dashboard.diff_fields(dash_lib.file_raw[pick], full)
-                            if not diff and pick not in dash_lib.overridden:
-                                st.info("Nothing has changed.")
-                            elif not diff:
-                                if revert_wording(pick, now, norms.dashboard.file_fields(dash_lib.file_raw[pick])):
-                                    st.session_state["ed_reset"] = True
-                                    st.session_state["ed_notice"] = "That is the same as the file's own wording, so the edit has been removed."
-                                    st.rerun()
-                                st.error("The change could not be saved. Please try again.")
-                            elif save_wording_edit(pick, diff, now, full, dash_lib.file_hash.get(pick) or row.hash):
-                                st.session_state["ed_notice"] = f"Saved. {row.title} is back to draft until you approve it again, in the box above."
-                                st.rerun()
-                            else:
-                                st.error("The change could not be saved. Please try again.")
-                    if revert_clicked:
-                        if revert_wording(pick, now, norms.dashboard.file_fields(dash_lib.file_raw[pick])):
-                            st.session_state["ed_reset"] = True
-                            st.session_state["ed_notice"] = f"{row.title} is back to the file's own wording, and needs approving again."
+                            kept_values = {k: (v or "").strip() for k, v in test_payload_data.items()}
+                            read_back = st.session_state.get(f"raw::autofill::{assessment_type}")
+                            if read_back and autofill_done.get(assessment_type) == pdf_sig:
+                                st.session_state.setdefault("autofill_log", []).append(
+                                    {"type": assessment_type, "by": read_back["by"], "read": read_back["read"], "kept": kept_values}
+                                )
+                            new_test = {
+                                "uid": report_drafts.new_uid(),
+                                "type": assessment_type,
+                                "data": kept_values,
+                                "pdf_filename": pdf_filename_str,
+                                "pdf_bytes": pdf_bytes_content,
+                                "added_by": st.session_state.get("clinician_email") or "clinician",
+                            }
+                            view = reader_views.get(assessment_type)
+                            if read_back and read_back["by"].startswith("PDF reader") and autofill_done.get(assessment_type) == pdf_sig:
+                                # the app's own reader supplied these values and you checked them, so the AI is not sent this PDF when drafting
+                                new_test["from_reader"] = True
+                                if view and view["sig"] == pdf_sig and view["result"].status == "ok":
+                                    new_test["extra"] = {k: v.display for k, v in view["result"].values.items()}
+                                    new_test["printed_ranges"] = list(view["result"].printed_ranges)
+                            st.session_state.participant_tests.append(new_test)
+                            autofill_unverified.pop(assessment_type, None)
+                            draft_save()
+                            st.success(f"Successfully added {assessment_type} to {participant_name}'s profile!")
                             st.rerun()
-                        st.error("The change could not be saved. Please try again.")
-                    history = wording_history(pick)
-                    if history:
-                        st.markdown("**Recent changes to this result**")
-                        for h in history:
-                            when = h.get("at")
-                            when = when.strftime("%d %b %Y %H:%M") if hasattr(when, "strftime") else ""
-                            names = ", ".join(norms.dashboard.COLUMN_LABELS.get(c, c) for c in (h.get("changed") or [])) or "no words"
-                            st.caption(f"{when} · {h.get('by', '')} · {'reverted to the file' if h.get('action') == 'revert' else 'edited'}: {names}")
-            if not age_years or sex_choice == "Not stated":
-                st.info("Enter the participant's age and sex at the top so results can be compared with the expected range for their age and sex. Some results need only an age, and some need neither.")
-            dash_all, _unused = norms.dashboard.build_tiles(st.session_state.participant_tests, comparisons_all, dash_lib, include_drafts=True, exclude=(), approvals=approvals)
-            labels = {t.key: t.title for t in dash_all}
-            st.session_state["cmp_excluded"] = [k for k in (st.session_state.get("cmp_excluded") or []) if k in labels]
-            excluded = list(st.session_state["cmp_excluded"])
-            if dash_all:
-                st.multiselect("Leave these out of the report", options=list(labels), format_func=lambda k: labels[k], key="cmp_excluded",
-                               help="Anything left out is not shown to the participant. Use this if a result looks unreliable.")
-                excluded = list(st.session_state.get("cmp_excluded") or [])
-            dash_tiles, dash_hidden = norms.dashboard.build_tiles(st.session_state.participant_tests, comparisons_all, dash_lib, include_drafts=False, exclude=excluded, approvals=approvals)
-            if not st.session_state.participant_tests:
-                st.caption("Add assessments above to see the dashboard the participant will receive.")
-            elif dash_all:
-                light_word = {"green": "🟢 doing well", "amber": "🟠 room to improve", "red": "🔴 focus first", "info": "⚪ for information", "blue": "🔵 lower than usual, healthy"}
-                st.markdown("| Result | Value | Light | Wording |\n|---|---|---|---|\n" + "\n".join(
-                    f"| {t.title} | {t.value_text or '-'} | {light_word.get(t.light, t.light)} | {'approved' if (t.approved and t.key not in excluded) else ('left out' if t.key in excluded else 'DRAFT: not shown yet')} |"
-                    for t in dash_all))
-            else:
-                st.warning("None of the results entered can be shown on the dashboard yet.")
-            not_shown = [h for h in dash_hidden if h["key"] not in excluded]
-            if not_shown:
-                st.warning("These results will not be shown to the participant, because their wording is not approved yet: " + ", ".join(h["title"] for h in not_shown)
-                           + ". Preview shows them marked as drafts. Approve them in the box above once you are happy with the words.")
-            missing = norms.dashboard.uncovered(st.session_state.participant_tests)
-            if missing:
-                st.caption("Saved, but with no dashboard tiles yet: " + "; ".join(missing) + ".")
-            if comparisons_all:
-                with st.expander("How each result compares with reference data (for you, not the participant)"):
-                    st.markdown(norms.clinician_table(comparisons_all))
-            if dash_all:
-                st.text_area("Your personal note to the participant (optional)", key="cmp_note", max_chars=NOTE_MAX, height=140,
-                             placeholder="e.g. Lovely to see you again. Your numbers are heading the right way, and I'd like us to focus on... ",
-                             help="Shown at the top of the participant's page, in your own words. Plain text. It is never sent to any AI service.")
-                st.text_input("Sign it as", key="cmp_note_by", max_chars=60, placeholder="e.g. John (leave blank for 'Your clinician')")
-            if report_note and not dash_tiles:
-                st.warning("Your personal note will not appear in the report, because none of the results have approved wording yet.")
 
-            # --- LINKED FINDINGS: results from different tests that point the same way ---
-            all_links = norms.dashboard.linked_findings(st.session_state.participant_tests, None, comparisons_all)
-            shown_links = norms.dashboard.linked_findings(st.session_state.participant_tests, {t.key for t in dash_tiles}, comparisons_all)
-            st.markdown("#### 🔗 Connections between the results")
-            for check in norms.dashboard.data_checks(st.session_state.participant_tests):
-                st.warning("Check before publishing (not shown to the participant): " + check)
-            if all_links:
-                st.caption("Results from different tests (for example the health checks and the force plates) that point to the same side or "
-                           "the same thing. They are only put side by side: nothing here says why. Untick any you don't want in the report, "
-                           "and add your interpretation below.")
-                for g in all_links:
-                    in_report = any(g["title"] == s["title"] for s in shown_links)
-                    with st.container(border=True):
-                        st.markdown(f"**{g['title']}**" + ("" if in_report else " _(not in the report yet: some of these results are drafts or left out)_"))
-                        for item in g["items"]:
-                            st.markdown(f"- {item}")
-                        st.checkbox("Include in the participant's report", value=True, key=f"cmp_link::{g['title']}")
-            else:
-                st.caption("No results from different tests point the same way for this participant.")
-            st.text_area("Clinical interpretation (optional)", key="cmp_interpretation", max_chars=NOTE_MAX, height=140,
-                         placeholder="e.g. The lower muscle and the weaker push on the left leg fit with the knee problem you told me about. We will...",
-                         help="Shown under the linked findings in the participant's report, in your own words, signed with the name above. "
-                              "Plain text. It is never sent to any AI service.")
+                    st.divider()
 
-            # --- WHAT THIS ALL MEANS: one plain-English paragraph (good news, what needs work, good news), built from the lights, no AI ---
-            if dash_tiles:
-                st.markdown("#### 🗣️ What this all means")
-                auto_meaning = norms.dashboard.meaning_paragraph(dash_tiles, dash_lib.summary,
-                                                                 report_links(st.session_state.participant_tests, dash_tiles, st.session_state, comparisons_all)[0])
-                st.caption("A plain-English paragraph near the top of the participant's page: something good, then what needs work, then something good to finish. "
-                           "It is written from the results by fixed rules (no AI), so it changes as you change the results above.")
-                if (st.session_state.get("cmp_meaning") or "").strip():
-                    st.info("Your edited version will be used. Clear the box to go back to the automatic paragraph.")
-                else:
-                    st.success(auto_meaning)
-                    if st.button("✏️ Edit this paragraph", key="cmp_meaning_edit"):
-                        st.session_state.cmp_meaning = auto_meaning
-                        st.rerun()
-                if (st.session_state.get("cmp_meaning") or "").strip():
-                    st.text_area("Your version of 'What this all means'", key="cmp_meaning", max_chars=NOTE_MAX, height=180,
-                                 help="Shown to the participant instead of the automatic paragraph. Plain text. It is never sent to any AI service.")
-        st.divider()
-    else:
-        # --- COMPARISON WITH REFERENCE DATA ---
-        st.markdown("#### 📊 Comparison with reference data")
-        if not NORMS_AVAILABLE:
-            st.caption("Reference data is not installed on this server, so no comparisons are made.")
-        elif not st.session_state.participant_tests:
-            st.caption("Add assessments to see how the results compare with published reference data for the participant's age and sex.")
-        else:
-            if not age_years or sex_choice == "Not stated":
-                st.info("Enter the participant's age and sex at the top to compare their results with reference data for their age and sex. Some comparisons need only an age.")
-            if comparisons_all:
-                st.markdown(norms.clinician_table(comparisons_all))
-                labels = {c["key"]: c["label"] for c in comparisons_all}
-                st.multiselect("Leave these out of the report", options=list(labels), format_func=lambda k: labels[k], key="cmp_excluded",
-                               help="Anything left out is not shown to the participant. Use this if a result looks unreliable.")
-                st.caption("The participant sees these on two pages, 'Your results at a glance' and 'Your results in detail', with plain-English sentences and the full source "
-                           "for every range. The sentences come from fixed wording, not from the AI. Preview the report to see them.")
-                if compare_page_shown(comparisons_all):  # the note goes on that page, so only offer it when there will be one
-                    st.text_area("Your personal note to the participant (optional)", key="cmp_note", max_chars=NOTE_MAX, height=140,
-                                 placeholder="e.g. Lovely to see you again. Your numbers are heading the right way, and I'd like us to focus on... ",
-                                 help="Shown at the top of the 'Your results at a glance' page, in your own words. Plain text. It is never sent to any AI service.")
-                    st.text_input("Sign it as", key="cmp_note_by", max_chars=60, placeholder="e.g. John (leave blank for 'Your clinician')")
-            else:
-                st.caption("None of the results entered can be compared with reference data yet.")
-            if report_note and not compare_page_shown(comparisons):
-                st.warning("Your personal note will not appear in the report. It goes on the 'Your results at a glance' page, and that page is only shown when at least one result "
-                           "can be compared (and has not been left out).")
-        st.divider()
+                    comparisons_all = compute_comparisons(st.session_state.participant_tests, age_years, sex_choice, height_cm)
+                    excluded = list(st.session_state.get("cmp_excluded") or [])
+                    # in dashboard mode the report is built from all the comparisons and the left-out list is applied to its tiles; in classic mode it is applied here
+                    comparisons = comparisons_all if REPORT_MODE == "dashboard" else [c for c in comparisons_all if c["key"] not in excluded]
+                    report_note = clean_note(st.session_state.get("cmp_note", ""))
+                    report_note_by = clean_note(st.session_state.get("cmp_note_by", ""), 60, single_line=True)
+                    dash_lib, dash_tiles, dash_all = None, [], []
 
-    # --- DEVICE REPORTS TO SHARE WITH THE PARTICIPANT ---
-    pdf_tests = [t for t in st.session_state.participant_tests if t.get("pdf_bytes")]
-    shared_tests, files_ok = [], False
-    if pdf_tests:
-        st.markdown("#### 📎 Device reports to share with the participant")
-        if not FILE_SHARING_ON:
-            st.caption("Sharing the original reports with participants is switched off, because no private storage has been set up. See PDF_SHARING.md.")
-        else:
-            st.caption("Tick the reports the participant may open from their page. They are stored privately and shown only to them, after they sign in. "
-                       "A report usually shows the participant's name and date of birth, so check that each one is theirs.")
-            for n, t in enumerate(pdf_tests):
-                sig = hashlib.sha256(t["pdf_bytes"]).hexdigest()[:16]
-                if st.checkbox(f"Share: {t['type']} ({t.get('pdf_filename') or 'report'}, {friendly_size(len(t['pdf_bytes']))})",
-                               value=t["type"] not in UNSHARED_BY_DEFAULT, key=f"share::{n}::{sig}"):
-                    shared_tests.append(t)
-            if shared_tests:
-                files_ok = st.checkbox("I have checked that every report ticked above belongs to this participant, and I am happy for them to see it.", key="chk_files_ok")
-        st.divider()
-    # a draft started from a published report keeps that report's device PDFs when it is published again for the same date,
-    # except for a test given a new PDF above
-    carried_files = []
-    from_scan = st.session_state.get("draft_from_scan")
-    if from_scan and db and record_id and from_scan == f"{record_id}|{assessment_date}":
-        try:
-            prior = db.collection(REPORTS).document(record_id).collection("scans").document(str(assessment_date)).get()
-            new_types = {t["type"] for t in shared_tests}
-            carried_files = [f for f in ((prior.to_dict() or {}).get("shared_files") or []) if f.get("object") and f.get("label") not in new_types] if prior.exists else []
-        except Exception:
-            log.exception("Could not read the published report's shared files")
-        if carried_files:
-            st.caption("📎 Kept from the published report for the participant to open: " + ", ".join(f.get("label") or "report" for f in carried_files) + ".")
+                    if REPORT_MODE == "classic":
+                        # ==========================================
+                        # MODULAR CLINICAL GENERATION ENGINES
+                        # ==========================================
+                        st.subheader("🧩 Expert Clinical Review & Synthesis Engine")
+                        st.markdown("Compile, review, and refine clinical evaluations by physiological domain.")
+                        st.caption(
+                            "If a draft flags something to check, a bold red box appears under the text box, and the note is marked in the text "
+                            "with a warning sign. Notes are removed from the participant's report, and you cannot publish until each one is "
+                            "resolved and its whole line deleted."
+                        )
 
-    # --- REVIEW, APPROVE & PUBLISH ---
-    st.markdown("#### ✅ Review & Approve")
-    if st.checkbox("👁️ Preview the report as the participant will see it", key="chk_preview"):
-        if participant_name:
-            preview_html, _ = build_report(
-                participant_name, age_gender, assessment_date, body_mass_height,
-                st.session_state.participant_tests, st.session_state, comparisons, report_note, report_note_by, preview=True, exclude=excluded,
-                files_shared=bool(shared_tests or carried_files),
-            )
-            components.html(preview_html, height=700, scrolling=True)
-        else:
-            st.info("Enter the participant's name to preview the report.")
+                        for mod in MODULES:
+                            with st.container():
+                                st.markdown(mod["heading"])
+                                mod_tests = [t for t in st.session_state.participant_tests if mod["match"](t["type"])]
 
-    verified_staff = st.session_state.get("clinician_email")
-    if verified_staff:
-        approver = verified_staff
-        st.caption(f"Approving as **{verified_staff}** (verified Google sign-in).")
-    else:
-        approver = st.text_input("Approving clinician (full name)", key="approver_name", max_chars=80)
-    approved = st.checkbox(
-        ("I confirm I have reviewed this report and approve it for release to the participant." if REPORT_MODE == "dashboard"
-         else "I confirm a clinician has reviewed and approved this report, including all AI-assisted drafting, before it is released to the participant."),
-        key="chk_approved",
-    )
+                                if st.button(mod["button"], use_container_width=True, key=mod["button_key"]):
+                                    if not participant_name:
+                                        st.warning("Please enter participant name.")
+                                    elif not mod_tests:
+                                        st.info(mod["empty_msg"])
+                                    elif gemini_ready():
+                                        drafted = False
+                                        with st.spinner(mod["spinner"]):
+                                            file_refs = []
+                                            try:
+                                                context_str = f"Participant details (age/sex only; identity withheld): {redact_for_ai(age_gender)}\n"
+                                                for t in mod_tests:
+                                                    context_str += test_context_line(t)
+                                                if NORMS_AVAILABLE:
+                                                    context_str += norms.comparison_context(comparisons, {t["type"] for t in mod_tests})
+                                                file_refs = upload_pdfs([t for t in mod_tests if not t.get("from_reader")])
+                                                prompt = build_module_prompt(mod, context_str)
+                                                store_draft(mod["state_key"], tidy_check_notes(strip_code_fences(generate([*file_refs, prompt]))))
+                                                drafted = True
+                                            except PdfAttachError as e:
+                                                st.error(str(e))
+                                            except Exception:
+                                                fail("Drafting failed. Please try again.", f"Generation error in {mod['button_key']}", ai=True)
+                                            finally:
+                                                delete_uploaded(file_refs)
+                                        if drafted:
+                                            st.rerun()
 
-    # --- PUBLISH & SYNC TO GOOGLE CLOUD (LONGITUDINAL SUBCOLLECTION) ---
-    if st.button("💾 Publish & Sync New Scan to Cloud", type="primary", use_container_width=True):
-        new_email = clean_email(patient_email)
-        if not participant_name or not c_key:
-            st.warning("Please ensure a valid participant name is entered.")
-        elif REPORT_MODE == "dashboard" and not dash_tiles:
-            st.warning("There is nothing to publish yet: none of this participant's results have approved wording. See the dashboard section above.")
-        elif any(has_unresolved_notes(st.session_state.get(k, "")) for k in TEXT_KEYS):
-            st.warning("Some drafts still contain CHECK notes or stray pieces of them. Resolve each one and delete its whole line before publishing.")
-        elif new_email is None:
-            st.warning("That email address doesn't look right.")
-        elif lookup_failed or not db:
-            st.error("Couldn't check for existing records with this name, so nothing was published. Please try again.")
-        elif not identity_chosen:
-            st.warning("A participant with this name is already on record. Choose which participant this is (under their name) before publishing.")
-        elif not new_email and not (existing_profile and existing_info.get("has_email")):
-            st.warning("Please enter the participant's email, so they can sign in to see their report.")
-        elif shared_tests and not files_ok:
-            st.warning("Please tick the box confirming that every report you are sharing belongs to this participant.")
-        elif shared_tests and sum(len(t["pdf_bytes"]) for t in shared_tests) > MAX_SHARED_TOTAL_BYTES:
-            st.warning(f"The reports you are sharing are too large together (the limit is {MAX_SHARED_TOTAL_BYTES // 1024 // 1024} MB). Untick some.")
-        elif shared_tests and not all(is_pdf(t["pdf_bytes"]) and len(t["pdf_bytes"]) <= MAX_SHARED_PDF_BYTES for t in shared_tests):
-            st.warning("One of the reports you are sharing is not a valid PDF, or is too large to share. Untick it.")
-        elif bad_prices:
-            st.warning("Please fix the tier prices before publishing.")
-        elif not (approver or "").strip() or not approved:
-            st.warning("Please enter the approving clinician's name and tick the approval box before publishing.")
-        elif not db:
-            st.error("Database connection unavailable.")
-        else:
-            try:
-                final_html_output, safe = build_report(
-                    participant_name, age_gender, assessment_date, body_mass_height,
-                    st.session_state.participant_tests, st.session_state, comparisons, report_note, report_note_by, exclude=excluded,
-                    files_shared=bool(shared_tests or carried_files),
-                )
-                note_shown = bool(dash_tiles) if REPORT_MODE == "dashboard" else compare_page_shown(comparisons)
+                                st.text_area(mod["edit_label"], height=180, key=mod["state_key"])
+                                show_check_notes(st.session_state.get(mod["state_key"], ""))
 
-                scan_id = str(assessment_date)
-                scan_record = {
-                    "assessment_date": scan_id,
-                    "tests_count": len(st.session_state.participant_tests),
-                    "tests": strip_pdf_payloads(st.session_state.participant_tests),
-                    "body_mass_height": body_mass_height,
-                    "age_gender": age_gender,
-                    "age_years": int(age_years) if age_years else None,
-                    "sex": sex_choice if sex_choice != "Not stated" else "",
-                    "height_cm": float(height_cm) if height_cm else None,
-                    "comparisons": comparisons,
-                    "norms_version": norms.NORMS_VERSION if NORMS_AVAILABLE else "",
-                    # the note is only kept if it was actually shown to the participant
-                    "clinician_note": report_note if note_shown else "",
-                    "clinician_note_by": report_note_by if (report_note and note_shown) else "",
-                    # the linked findings and interpretation exactly as on the participant's page (dashboard mode only)
-                    **(dict(zip(("linked_findings", "clinical_interpretation"), report_links(st.session_state.participant_tests, dash_tiles, st.session_state, comparisons)))
-                       if REPORT_MODE == "dashboard" and NORMS_AVAILABLE else {}),
-                    "plain_english_summary": report_meaning(st.session_state.participant_tests, dash_tiles, st.session_state, comparisons, dash_lib)
-                                             if REPORT_MODE == "dashboard" and NORMS_AVAILABLE and dash_tiles else "",
-                    "report_mode": REPORT_MODE,
-                    "dashboard": [t.record() for t in dash_tiles] if REPORT_MODE == "dashboard" else [],
-                    "wording": {t.key: t.hash for t in dash_tiles} if REPORT_MODE == "dashboard" else {},
-                    "library_version": dash_lib.version if (REPORT_MODE == "dashboard" and dash_lib) else "",
-                    "shared_files": [],            # filled in below, once the files have been stored
-                    "master_html": safe["ta_master"],
-                    "plain_english_html": safe["ta_pe"],
-                    "html_output": final_html_output,
-                    "approved_by": approver.strip(),
-                    "approved_at": firestore.SERVER_TIMESTAMP,
-                    "ai_used": list(st.session_state.get("ai_used", [])),
-                    "ai_usage": ai_usage_for_record(),
-                }
-                record_size = len(json.dumps(scan_record, default=str).encode("utf-8"))
-                if record_size > MAX_FIRESTORE_DOC_BYTES:
-                    st.error(f"This report is too large to store ({record_size / 1024:.0f} KB). Please shorten the clinical text.")
-                else:
-                    profile_record = {
-                        "name_lower": c_key,
-                        "name": participant_name.strip(),
-                        **{f"price_{tier}": fmt_price(prices[tier]) for tier in TIERS},
-                        "updated_at": firestore.SERVER_TIMESTAMP,
-                    }
-                    if new_email:
-                        profile_record["email"] = new_email
-                    profile_record.update(NO_PIN_FIELDS)
-                    is_new_record = record_id is None
-                    target_id = record_id or new_patient_id()
-                    if is_new_record:
-                        profile_record["created_at"] = firestore.SERVER_TIMESTAMP
+                            st.divider()
 
-                    profile_ref = db.collection(REPORTS).document(target_id)
-                    scan_ref = profile_ref.collection("scans").document(scan_id)
-                    old_files = []
-                    try:
-                        prior = scan_ref.get()
-                        old_files = [f for f in ((prior.to_dict() or {}).get("shared_files") or []) if f.get("object")] if prior.exists else []
-                    except Exception:
-                        log.exception("Could not read the existing scan's shared files")
-                    if old_files and not FILE_SHARING_ON:
-                        raise StorageError("This date already has shared reports, and file storage is switched off, so they cannot be replaced. Switch storage back on first.")
-                    uploaded = []
-                    try:
-                        for t in shared_tests:
-                            data = t["pdf_bytes"]
-                            name = shared_file_upload(data)
-                            uploaded.append({"file_id": name[:-4], "object": name, "label": t["type"], "size": len(data), "sha256": hashlib.sha256(data).hexdigest(),
-                                             "shared_by": approver.strip(), "original_name": t.get("pdf_filename") or ""})
-                        scan_record["shared_files"] = uploaded + carried_files
-                        profile_ref.set(profile_record, merge=True)
-                        scan_ref.set(scan_record)
-                    except Exception:
-                        for f in uploaded:                       # nothing is left behind if the publish did not complete
+                        # Module 4: Master Synthesis & Plain English Breakdown
+                        with st.container():
+                            st.subheader("🎯 Module 4: Master Synthesis & Longitudinal Progress Analysis")
+                            st.markdown("Synthesize all modules, evaluate historical progress deltas against previous scans, and generate patient-friendly coaching guides.")
+
+                            col_gen1, col_gen2 = st.columns(2)
+                            with col_gen1:
+                                if st.button("✨ Draft Master Executive Synthesis & Delta Analysis", use_container_width=True, key="btn_master"):
+                                    if not any(st.session_state[k].strip() for k in ("ta_mod1", "ta_mod2", "ta_mod3")):
+                                        st.warning("Please draft at least one module review first.")
+                                    elif any(has_unresolved_notes(st.session_state[k]) for k in ("ta_mod1", "ta_mod2", "ta_mod3")):
+                                        st.warning("Please resolve and delete the CHECK notes in the module reviews before drafting the summary.")
+                                    elif gemini_ready():
+                                        drafted = False
+                                        with st.spinner("Synthesizing master executive review and tracking longitudinal progress..."):
+                                            try:
+                                                history_context = ""
+                                                if previous_scan:
+                                                    history_context = (
+                                                        f"\n\nPREVIOUS SCAN HISTORY (Date: {previous_scan.get('assessment_date')}):\n"
+                                                        f"Previous Metrics / Summary: {json.dumps(for_history(strip_pdf_payloads(previous_scan.get('tests', []))), default=str)}\n"
+                                                        f"Previous Master Summary: {previous_scan.get('master_html', 'None')}\n"
+                                                    )
+
+                                                master_prompt = build_master_prompt(
+                                                    history_context,
+                                                    {k: st.session_state[k] for k in ("ta_mod1", "ta_mod2", "ta_mod3")},
+                                                )
+                                                store_draft("ta_master", tidy_check_notes(strip_code_fences(generate(master_prompt))))
+                                                drafted = True
+                                            except Exception:
+                                                fail("Drafting failed. Please try again.", "Generation error in master synthesis", ai=True)
+                                        if drafted:
+                                            st.rerun()
+
+                            with col_gen2:
+                                if st.button("🗣️ Draft Plain English Patient Breakdown", use_container_width=True, key="btn_pe"):
+                                    if not st.session_state.ta_master.strip():
+                                        st.warning("Please generate the Master Executive Synthesis first.")
+                                    elif has_unresolved_notes(st.session_state.ta_master):
+                                        st.warning("Please resolve and delete the CHECK notes in the master summary first.")
+                                    elif gemini_ready():
+                                        drafted = False
+                                        with st.spinner("Drafting plain English coaching guide..."):
+                                            try:
+                                                pe_prompt = build_plain_english_prompt(st.session_state.ta_master)
+                                                store_draft("ta_pe", tidy_check_notes(strip_code_fences(generate(pe_prompt))))
+                                                drafted = True
+                                            except Exception:
+                                                fail("Drafting failed. Please try again.", "Generation error in plain English breakdown", ai=True)
+                                        if drafted:
+                                            st.rerun()
+
+                            st.text_area("Edit Master Executive Synthesis (HTML)", height=220, key="ta_master")
+                            show_check_notes(st.session_state.get("ta_master", ""))
+                            st.text_area("Edit Plain English Breakdown (HTML)", height=220, key="ta_pe")
+                            show_check_notes(st.session_state.get("ta_pe", ""))
+
+                    st.divider()
+
+                    # ==========================================
+                    # BESPOKE PLAN PRICES (the plans themselves are requested by participants and written by you: see "Plan requests" below)
+                    # ==========================================
+                    st.subheader("💷 Bespoke plan price")
+                    st.markdown(
+                        f"Participants can request a 60-day bespoke plan from their portal at this price. You write each plan yourself "
+                        f"after payment, within {PLAN_TURNAROUND_DAYS} working days (see **Plan requests** at the bottom of this page)."
+                    )
+
+                    price_inputs = {}
+                    for col, tier in zip(st.columns(3), TIERS):
+                        with col:
+                            price_inputs[tier] = st.text_input(f"{tier}-Day Plan Price (£)", value=TIER_INFO[tier]["default_price"], key=f"p_{tier}", max_chars=10)
+                    prices = {tier: parse_price(v) for tier, v in price_inputs.items()}
+                    bad_prices = [tier for tier, p in prices.items() if p is None]
+                    if bad_prices:
+                        st.warning(f"Invalid price for the {', '.join(bad_prices)}-day plan(s). Enter an amount between £0.50 and £10,000.")
+                    if existing_info:
+                        stored_prices = {t: parse_price(existing_info.get(f"price_{t}")) for t in TIERS}
+                        if any(stored_prices[t] is not None and stored_prices[t] != prices[t] for t in TIERS):
+                            st.warning(
+                                "Stored prices for this participant: "
+                                + ", ".join(f"{t}-day £{fmt_price(stored_prices[t])}" for t in TIERS)
+                                + ". Publishing will replace them with the prices entered above."
+                            )
+
+                    st.divider()
+
+                    # --- THE DASHBOARD THE PARTICIPANT WILL SEE ---
+                    if REPORT_MODE == "dashboard":
+                        st.markdown("#### 📊 The participant's dashboard")
+                        if not NORMS_AVAILABLE:
+                            st.error("The dashboard code is not installed on this server (the norms folder is missing), so no report can be built.")
+                        else:
+                            dash_lib = dashboard_library()
+                            approvals = approval_hashes()
+                            for problem in dash_lib.errors:
+                                st.error(problem)
+                            n_approved = sum(1 for r in dash_lib.rows if norms.dashboard.approval_status(r, approvals) in ("file", "approved"))
+                            with st.expander(f"Wording library check: {len(dash_lib.errors)} problems, {len(dash_lib.warnings)} suggestions, {n_approved} of {len(dash_lib.rows)} results approved"):
+                                st.caption("The words on the participant's page come from norms/measures.csv and norms/summary.csv. To change a word, edit those files in Excel or Google Sheets, save as CSV UTF-8, "
+                                           "and upload them. A result is only shown to participants once you approve it in the box below. See DASHBOARD.md.")
+                                for problem in dash_lib.warnings:
+                                    st.caption(problem)
+                                if not dash_lib.problems:
+                                    st.caption("No problems found.")
+                            who = (st.session_state.get("clinician_email") or "").strip()
+                            status_words = {"file": "approved (in the file)", "approved": "✅ approved", "changed": "⚠️ the wording changed since you approved it: approve it again",
+                                            "incomplete": "not finished: some words are missing in measures.csv", "error": "has an error: see the problems above", "none": "not approved yet"}
+                            with st.expander("✅ Approve the wording (read each one, then approve)", expanded=n_approved == 0):
+                                st.caption("Nothing reaches a participant until you approve it here. Your name and the date are recorded. If a word is changed in measures.csv later, that result "
+                                           "needs approving again. Approve only what you would be happy to say to a patient.")
+                                if not who:
+                                    st.text_input("Your name (recorded with each approval)", key="wording_approver", max_chars=80)
+                                    who = (st.session_state.get("wording_approver") or "").strip()
+                                records = load_wording_approvals()
+                                todo = []
+                                for row in sorted(dash_lib.rows, key=lambda r: (r.order, r.key)):
+                                    status = norms.dashboard.approval_status(row, approvals)
+                                    with st.container():
+                                        st.markdown(f"**{row.title}** · {status_words[status]}")
+                                        st.caption(row.what_it_is)
+                                        if row.key in dash_lib.overridden:
+                                            st.caption(f"✏️ Edited in the app by {dash_lib.overridden[row.key].get('updated_by', 'a clinician')}.")
+                                        for light_name, head, text, do in norms.dashboard.wording_for_review(row):
+                                            st.markdown(f"*{light_name}:* **{head}** {text} **What to do:** {do}")
+                                        if status == "approved" and (records.get(row.key) or {}).get("approved_by"):
+                                            st.caption(f"Approved by {records[row.key]['approved_by']}.")
+                                        if status in ("none", "changed"):
+                                            todo.append(row)
+                                            if st.button(f"✅ Approve: {row.title}", key=f"appr_{row.key}"):
+                                                if not who:
+                                                    st.warning("Enter your name above first, so the approval can be recorded.")
+                                                elif approve_wording(row.key, row.hash, row.title, who):
+                                                    st.rerun()
+                                                else:
+                                                    st.error("The approval could not be saved. Please try again.")
+                                        elif status == "approved":
+                                            if st.button(f"↩ Withdraw approval: {row.title}", key=f"wdr_{row.key}"):
+                                                if withdraw_wording(row.key, who or "clinician"):
+                                                    st.rerun()
+                                        st.divider()
+                                if todo:
+                                    st.checkbox("I have read all of the wording above and I approve it", key="appr_all_read")
+                                    if st.button("✅ Approve all the finished wording above", key="appr_all"):
+                                        if not st.session_state.get("appr_all_read"):
+                                            st.warning("Please tick the box to say you have read it all first.")
+                                        elif not who:
+                                            st.warning("Enter your name above first, so the approvals can be recorded.")
+                                        else:
+                                            saved = [approve_wording(r.key, r.hash, r.title, who) for r in todo]
+                                            if all(saved):
+                                                st.rerun()
+                                            st.error("Some approvals could not be saved. Please try again.")
+                            with st.expander("✏️ Edit the wording (only you)"):
+                                if not can_edit_wording():
+                                    st.info(f"Editing the wording is switched off for this account. You are signed in as {st.session_state.get('clinician_email') or 'no Google account'}. "
+                                            "To switch it on, add a setting called WORDING_EDITORS to the Cloud Run service, with your Google email as its value (see DASHBOARD.md).")
+                                else:
+                                    if st.session_state.pop("ed_reset", None):
+                                        for k in [k for k in st.session_state if str(k).startswith("ed::")]:
+                                            st.session_state.pop(k, None)
+                                    if st.session_state.get("ed_notice"):
+                                        st.success(st.session_state.pop("ed_notice"))
+                                    st.caption("Change any of the words a participant reads. The ranges and the rules that decide the lights stay as they are. A result you edit goes back to draft "
+                                               "until you approve it again. Reports you have already published do not change.")
+                                    by_key = {r.key: r for r in dash_lib.rows}
+                                    order = [r.key for r in sorted(dash_lib.rows, key=lambda r: (r.order, r.key))]
+                                    pick = st.selectbox("Result to edit", order, format_func=lambda k: by_key[k].title, key="ed_pick")
+                                    row = by_key[pick]
+                                    now = norms.dashboard.effective_fields(row)
+                                    lights = {"info": ("info",), "range": ("green", "amber", "red"), "composite": ("green", "amber", "red")}.get(row.rule, ("green", "amber", "red", "low", "info"))
+                                    cols = ["title", "what_it_is"] + (["facts"] if row.rule in ("range", "info") else []) + ["book"] + [f"{lt}_{f}" for lt in lights for f in norms.dashboard.TEXT_FIELDS]
+                                    if pick in dash_lib.overridden:
+                                        ov = dash_lib.overridden[pick]
+                                        st.caption(f"✏️ Edited in the app by {ov.get('updated_by', 'a clinician')}. Only the words you changed differ from the file.")
+                                        if ov.get("base_hash") and ov["base_hash"] != dash_lib.file_hash.get(pick):
+                                            st.caption("measures.csv has also been changed since this edit. Your edited words are used, and the rest follow the file.")
+                                    typed = {}
+                                    for col in cols:
+                                        label = norms.dashboard.COLUMN_LABELS[col]
+                                        limit = norms.dashboard.FIELD_LIMITS.get(col) or norms.dashboard.FIELD_LIMITS.get(col.split("_", 1)[-1], 400)
+                                        if col in ("title", "book") or col.endswith("_headline"):
+                                            typed[col] = st.text_input(label, value=now[col], key=f"ed::{pick}::{col}", max_chars=limit)
+                                        else:
+                                            typed[col] = st.text_area(label, value=now[col], key=f"ed::{pick}::{col}", max_chars=limit, height=90)
+                                    save_clicked = st.button("💾 Save the wording", key="ed_save")
+                                    revert_clicked = pick in dash_lib.overridden and st.button("↩ Revert to the file's wording", key="ed_revert")
+                                    full = {**now, **{c: norms.dashboard.clean_field(c, v) for c, v in typed.items()}}
+                                    if save_clicked:
+                                        errors, warnings = norms.dashboard.check_edit(dash_lib, pick, full)
+                                        for e in errors:
+                                            st.error(e)
+                                        for w in warnings:
+                                            st.caption(w)
+                                        if not errors:
+                                            diff = norms.dashboard.diff_fields(dash_lib.file_raw[pick], full)
+                                            if not diff and pick not in dash_lib.overridden:
+                                                st.info("Nothing has changed.")
+                                            elif not diff:
+                                                if revert_wording(pick, now, norms.dashboard.file_fields(dash_lib.file_raw[pick])):
+                                                    st.session_state["ed_reset"] = True
+                                                    st.session_state["ed_notice"] = "That is the same as the file's own wording, so the edit has been removed."
+                                                    st.rerun()
+                                                st.error("The change could not be saved. Please try again.")
+                                            elif save_wording_edit(pick, diff, now, full, dash_lib.file_hash.get(pick) or row.hash):
+                                                st.session_state["ed_notice"] = f"Saved. {row.title} is back to draft until you approve it again, in the box above."
+                                                st.rerun()
+                                            else:
+                                                st.error("The change could not be saved. Please try again.")
+                                    if revert_clicked:
+                                        if revert_wording(pick, now, norms.dashboard.file_fields(dash_lib.file_raw[pick])):
+                                            st.session_state["ed_reset"] = True
+                                            st.session_state["ed_notice"] = f"{row.title} is back to the file's own wording, and needs approving again."
+                                            st.rerun()
+                                        st.error("The change could not be saved. Please try again.")
+                                    history = wording_history(pick)
+                                    if history:
+                                        st.markdown("**Recent changes to this result**")
+                                        for h in history:
+                                            when = h.get("at")
+                                            when = when.strftime("%d %b %Y %H:%M") if hasattr(when, "strftime") else ""
+                                            names = ", ".join(norms.dashboard.COLUMN_LABELS.get(c, c) for c in (h.get("changed") or [])) or "no words"
+                                            st.caption(f"{when} · {h.get('by', '')} · {'reverted to the file' if h.get('action') == 'revert' else 'edited'}: {names}")
+                            if not age_years or sex_choice == "Not stated":
+                                st.info("Enter the participant's age and sex at the top so results can be compared with the expected range for their age and sex. Some results need only an age, and some need neither.")
+                            dash_all, _unused = norms.dashboard.build_tiles(st.session_state.participant_tests, comparisons_all, dash_lib, include_drafts=True, exclude=(), approvals=approvals)
+                            labels = {t.key: t.title for t in dash_all}
+                            st.session_state["cmp_excluded"] = [k for k in (st.session_state.get("cmp_excluded") or []) if k in labels]
+                            excluded = list(st.session_state["cmp_excluded"])
+                            if dash_all:
+                                st.multiselect("Leave these out of the report", options=list(labels), format_func=lambda k: labels[k], key="cmp_excluded",
+                                               help="Anything left out is not shown to the participant. Use this if a result looks unreliable.")
+                                excluded = list(st.session_state.get("cmp_excluded") or [])
+                            dash_tiles, dash_hidden = norms.dashboard.build_tiles(st.session_state.participant_tests, comparisons_all, dash_lib, include_drafts=False, exclude=excluded, approvals=approvals)
+                            if not st.session_state.participant_tests:
+                                st.caption("Add assessments above to see the dashboard the participant will receive.")
+                            elif dash_all:
+                                light_word = {"green": "🟢 doing well", "amber": "🟠 room to improve", "red": "🔴 focus first", "info": "⚪ for information", "blue": "🔵 lower than usual, healthy"}
+                                st.markdown("| Result | Value | Light | Wording |\n|---|---|---|---|\n" + "\n".join(
+                                    f"| {t.title} | {t.value_text or '-'} | {light_word.get(t.light, t.light)} | {'approved' if (t.approved and t.key not in excluded) else ('left out' if t.key in excluded else 'DRAFT: not shown yet')} |"
+                                    for t in dash_all))
+                            else:
+                                st.warning("None of the results entered can be shown on the dashboard yet.")
+                            not_shown = [h for h in dash_hidden if h["key"] not in excluded]
+                            if not_shown:
+                                st.warning("These results will not be shown to the participant, because their wording is not approved yet: " + ", ".join(h["title"] for h in not_shown)
+                                           + ". Preview shows them marked as drafts. Approve them in the box above once you are happy with the words.")
+                            missing = norms.dashboard.uncovered(st.session_state.participant_tests)
+                            if missing:
+                                st.caption("Saved, but with no dashboard tiles yet: " + "; ".join(missing) + ".")
+                            if comparisons_all:
+                                with st.expander("How each result compares with reference data (for you, not the participant)"):
+                                    st.markdown(norms.clinician_table(comparisons_all))
+                            if dash_all:
+                                st.text_area("Your personal note to the participant (optional)", key="cmp_note", max_chars=NOTE_MAX, height=140,
+                                             placeholder="e.g. Lovely to see you again. Your numbers are heading the right way, and I'd like us to focus on... ",
+                                             help="Shown at the top of the participant's page, in your own words. Plain text. It is never sent to any AI service.")
+                                st.text_input("Sign it as", key="cmp_note_by", max_chars=60, placeholder="e.g. John (leave blank for 'Your clinician')")
+                            if report_note and not dash_tiles:
+                                st.warning("Your personal note will not appear in the report, because none of the results have approved wording yet.")
+
+                            # --- LINKED FINDINGS: results from different tests that point the same way ---
+                            all_links = norms.dashboard.linked_findings(st.session_state.participant_tests, None, comparisons_all)
+                            shown_links = norms.dashboard.linked_findings(st.session_state.participant_tests, {t.key for t in dash_tiles}, comparisons_all)
+                            st.markdown("#### 🔗 Connections between the results")
+                            for check in norms.dashboard.data_checks(st.session_state.participant_tests):
+                                st.warning("Check before publishing (not shown to the participant): " + check)
+                            if all_links:
+                                st.caption("Results from different tests (for example the health checks and the force plates) that point to the same side or "
+                                           "the same thing. They are only put side by side: nothing here says why. Untick any you don't want in the report, "
+                                           "and add your interpretation below.")
+                                for g in all_links:
+                                    in_report = any(g["title"] == s["title"] for s in shown_links)
+                                    with st.container(border=True):
+                                        st.markdown(f"**{g['title']}**" + ("" if in_report else " _(not in the report yet: some of these results are drafts or left out)_"))
+                                        for item in g["items"]:
+                                            st.markdown(f"- {item}")
+                                        st.checkbox("Include in the participant's report", value=True, key=f"cmp_link::{g['title']}")
+                            else:
+                                st.caption("No results from different tests point the same way for this participant.")
+                            st.text_area("Clinical interpretation (optional)", key="cmp_interpretation", max_chars=NOTE_MAX, height=140,
+                                         placeholder="e.g. The lower muscle and the weaker push on the left leg fit with the knee problem you told me about. We will...",
+                                         help="Shown under the linked findings in the participant's report, in your own words, signed with the name above. "
+                                              "Plain text. It is never sent to any AI service.")
+
+                            # --- WHAT THIS ALL MEANS: one plain-English paragraph (good news, what needs work, good news), built from the lights, no AI ---
+                            if dash_tiles:
+                                st.markdown("#### 🗣️ What this all means")
+                                auto_meaning = norms.dashboard.meaning_paragraph(dash_tiles, dash_lib.summary,
+                                                                                 report_links(st.session_state.participant_tests, dash_tiles, st.session_state, comparisons_all)[0])
+                                st.caption("A plain-English paragraph near the top of the participant's page: something good, then what needs work, then something good to finish. "
+                                           "It is written from the results by fixed rules (no AI), so it changes as you change the results above.")
+                                if (st.session_state.get("cmp_meaning") or "").strip():
+                                    st.info("Your edited version will be used. Clear the box to go back to the automatic paragraph.")
+                                else:
+                                    st.success(auto_meaning)
+                                    if st.button("✏️ Edit this paragraph", key="cmp_meaning_edit"):
+                                        st.session_state.cmp_meaning = auto_meaning
+                                        st.rerun()
+                                if (st.session_state.get("cmp_meaning") or "").strip():
+                                    st.text_area("Your version of 'What this all means'", key="cmp_meaning", max_chars=NOTE_MAX, height=180,
+                                                 help="Shown to the participant instead of the automatic paragraph. Plain text. It is never sent to any AI service.")
+                        st.divider()
+                    else:
+                        # --- COMPARISON WITH REFERENCE DATA ---
+                        st.markdown("#### 📊 Comparison with reference data")
+                        if not NORMS_AVAILABLE:
+                            st.caption("Reference data is not installed on this server, so no comparisons are made.")
+                        elif not st.session_state.participant_tests:
+                            st.caption("Add assessments to see how the results compare with published reference data for the participant's age and sex.")
+                        else:
+                            if not age_years or sex_choice == "Not stated":
+                                st.info("Enter the participant's age and sex at the top to compare their results with reference data for their age and sex. Some comparisons need only an age.")
+                            if comparisons_all:
+                                st.markdown(norms.clinician_table(comparisons_all))
+                                labels = {c["key"]: c["label"] for c in comparisons_all}
+                                st.multiselect("Leave these out of the report", options=list(labels), format_func=lambda k: labels[k], key="cmp_excluded",
+                                               help="Anything left out is not shown to the participant. Use this if a result looks unreliable.")
+                                st.caption("The participant sees these on two pages, 'Your results at a glance' and 'Your results in detail', with plain-English sentences and the full source "
+                                           "for every range. The sentences come from fixed wording, not from the AI. Preview the report to see them.")
+                                if compare_page_shown(comparisons_all):  # the note goes on that page, so only offer it when there will be one
+                                    st.text_area("Your personal note to the participant (optional)", key="cmp_note", max_chars=NOTE_MAX, height=140,
+                                                 placeholder="e.g. Lovely to see you again. Your numbers are heading the right way, and I'd like us to focus on... ",
+                                                 help="Shown at the top of the 'Your results at a glance' page, in your own words. Plain text. It is never sent to any AI service.")
+                                    st.text_input("Sign it as", key="cmp_note_by", max_chars=60, placeholder="e.g. John (leave blank for 'Your clinician')")
+                            else:
+                                st.caption("None of the results entered can be compared with reference data yet.")
+                            if report_note and not compare_page_shown(comparisons):
+                                st.warning("Your personal note will not appear in the report. It goes on the 'Your results at a glance' page, and that page is only shown when at least one result "
+                                           "can be compared (and has not been left out).")
+                        st.divider()
+
+                    # --- DEVICE REPORTS TO SHARE WITH THE PARTICIPANT ---
+                    pdf_tests = [t for t in st.session_state.participant_tests if t.get("pdf_bytes")]
+                    shared_tests, files_ok = [], False
+                    if pdf_tests:
+                        st.markdown("#### 📎 Device reports to share with the participant")
+                        if not FILE_SHARING_ON:
+                            st.caption("Sharing the original reports with participants is switched off, because no private storage has been set up. See PDF_SHARING.md.")
+                        else:
+                            st.caption("Tick the reports the participant may open from their page. They are stored privately and shown only to them, after they sign in. "
+                                       "A report usually shows the participant's name and date of birth, so check that each one is theirs.")
+                            for n, t in enumerate(pdf_tests):
+                                sig = hashlib.sha256(t["pdf_bytes"]).hexdigest()[:16]
+                                if st.checkbox(f"Share: {t['type']} ({t.get('pdf_filename') or 'report'}, {friendly_size(len(t['pdf_bytes']))})",
+                                               value=t["type"] not in UNSHARED_BY_DEFAULT, key=f"share::{n}::{sig}"):
+                                    shared_tests.append(t)
+                            if shared_tests:
+                                files_ok = st.checkbox("I have checked that every report ticked above belongs to this participant, and I am happy for them to see it.", key="chk_files_ok")
+                        st.divider()
+                    # a draft started from a published report keeps that report's device PDFs when it is published again for the same date,
+                    # except for a test given a new PDF above
+                    carried_files = []
+                    from_scan = st.session_state.get("draft_from_scan")
+                    if from_scan and db and record_id and from_scan == f"{record_id}|{assessment_date}":
+                        try:
+                            prior = db.collection(REPORTS).document(record_id).collection("scans").document(str(assessment_date)).get()
+                            new_types = {t["type"] for t in shared_tests}
+                            carried_files = [f for f in ((prior.to_dict() or {}).get("shared_files") or []) if f.get("object") and f.get("label") not in new_types] if prior.exists else []
+                        except Exception:
+                            log.exception("Could not read the published report's shared files")
+                        if carried_files:
+                            st.caption("📎 Kept from the published report for the participant to open: " + ", ".join(f.get("label") or "report" for f in carried_files) + ".")
+
+                    # --- REVIEW, APPROVE & PUBLISH ---
+                    st.markdown("#### ✅ Review & Approve")
+                    if st.checkbox("👁️ Preview the report as the participant will see it", key="chk_preview"):
+                        if participant_name:
+                            preview_html, _ = build_report(
+                                participant_name, age_gender, assessment_date, body_mass_height,
+                                st.session_state.participant_tests, st.session_state, comparisons, report_note, report_note_by, preview=True, exclude=excluded,
+                                files_shared=bool(shared_tests or carried_files),
+                            )
+                            components.html(preview_html, height=700, scrolling=True)
+                        else:
+                            st.info("Enter the participant's name to preview the report.")
+
+                    verified_staff = st.session_state.get("clinician_email")
+                    if verified_staff:
+                        approver = verified_staff
+                        st.caption(f"Approving as **{verified_staff}** (verified Google sign-in).")
+                    else:
+                        approver = st.text_input("Approving clinician (full name)", key="approver_name", max_chars=80)
+                    approved = st.checkbox(
+                        ("I confirm I have reviewed this report and approve it for release to the participant." if REPORT_MODE == "dashboard"
+                         else "I confirm a clinician has reviewed and approved this report, including all AI-assisted drafting, before it is released to the participant."),
+                        key="chk_approved",
+                    )
+
+                    # --- PUBLISH & SYNC TO GOOGLE CLOUD (LONGITUDINAL SUBCOLLECTION) ---
+                    if st.button("💾 Publish & Sync New Scan to Cloud", type="primary", use_container_width=True):
+                        new_email = clean_email(patient_email)
+                        if not participant_name or not c_key:
+                            st.warning("Please ensure a valid participant name is entered.")
+                        elif REPORT_MODE == "dashboard" and not dash_tiles:
+                            st.warning("There is nothing to publish yet: none of this participant's results have approved wording. See the dashboard section above.")
+                        elif any(has_unresolved_notes(st.session_state.get(k, "")) for k in TEXT_KEYS):
+                            st.warning("Some drafts still contain CHECK notes or stray pieces of them. Resolve each one and delete its whole line before publishing.")
+                        elif new_email is None:
+                            st.warning("That email address doesn't look right.")
+                        elif lookup_failed or not db:
+                            st.error("Couldn't check for existing records with this name, so nothing was published. Please try again.")
+                        elif not identity_chosen:
+                            st.warning("A participant with this name is already on record. Choose which participant this is (under their name) before publishing.")
+                        elif not new_email and not (existing_profile and existing_info.get("has_email")):
+                            st.warning("Please enter the participant's email, so they can sign in to see their report.")
+                        elif shared_tests and not files_ok:
+                            st.warning("Please tick the box confirming that every report you are sharing belongs to this participant.")
+                        elif shared_tests and sum(len(t["pdf_bytes"]) for t in shared_tests) > MAX_SHARED_TOTAL_BYTES:
+                            st.warning(f"The reports you are sharing are too large together (the limit is {MAX_SHARED_TOTAL_BYTES // 1024 // 1024} MB). Untick some.")
+                        elif shared_tests and not all(is_pdf(t["pdf_bytes"]) and len(t["pdf_bytes"]) <= MAX_SHARED_PDF_BYTES for t in shared_tests):
+                            st.warning("One of the reports you are sharing is not a valid PDF, or is too large to share. Untick it.")
+                        elif bad_prices:
+                            st.warning("Please fix the tier prices before publishing.")
+                        elif not (approver or "").strip() or not approved:
+                            st.warning("Please enter the approving clinician's name and tick the approval box before publishing.")
+                        elif not db:
+                            st.error("Database connection unavailable.")
+                        else:
                             try:
-                                shared_file_delete(f["object"])
+                                final_html_output, safe = build_report(
+                                    participant_name, age_gender, assessment_date, body_mass_height,
+                                    st.session_state.participant_tests, st.session_state, comparisons, report_note, report_note_by, exclude=excluded,
+                                    files_shared=bool(shared_tests or carried_files),
+                                )
+                                note_shown = bool(dash_tiles) if REPORT_MODE == "dashboard" else compare_page_shown(comparisons)
+
+                                scan_id = str(assessment_date)
+                                scan_record = {
+                                    "assessment_date": scan_id,
+                                    "tests_count": len(st.session_state.participant_tests),
+                                    "tests": strip_pdf_payloads(st.session_state.participant_tests),
+                                    "body_mass_height": body_mass_height,
+                                    "age_gender": age_gender,
+                                    "age_years": int(age_years) if age_years else None,
+                                    "sex": sex_choice if sex_choice != "Not stated" else "",
+                                    "height_cm": float(height_cm) if height_cm else None,
+                                    "comparisons": comparisons,
+                                    "norms_version": norms.NORMS_VERSION if NORMS_AVAILABLE else "",
+                                    # the note is only kept if it was actually shown to the participant
+                                    "clinician_note": report_note if note_shown else "",
+                                    "clinician_note_by": report_note_by if (report_note and note_shown) else "",
+                                    # the linked findings and interpretation exactly as on the participant's page (dashboard mode only)
+                                    **(dict(zip(("linked_findings", "clinical_interpretation"), report_links(st.session_state.participant_tests, dash_tiles, st.session_state, comparisons)))
+                                       if REPORT_MODE == "dashboard" and NORMS_AVAILABLE else {}),
+                                    "plain_english_summary": report_meaning(st.session_state.participant_tests, dash_tiles, st.session_state, comparisons, dash_lib)
+                                                             if REPORT_MODE == "dashboard" and NORMS_AVAILABLE and dash_tiles else "",
+                                    "report_mode": REPORT_MODE,
+                                    "dashboard": [t.record() for t in dash_tiles] if REPORT_MODE == "dashboard" else [],
+                                    "wording": {t.key: t.hash for t in dash_tiles} if REPORT_MODE == "dashboard" else {},
+                                    "library_version": dash_lib.version if (REPORT_MODE == "dashboard" and dash_lib) else "",
+                                    "shared_files": [],            # filled in below, once the files have been stored
+                                    "master_html": safe["ta_master"],
+                                    "plain_english_html": safe["ta_pe"],
+                                    "html_output": final_html_output,
+                                    "approved_by": approver.strip(),
+                                    "approved_at": firestore.SERVER_TIMESTAMP,
+                                    "ai_used": list(st.session_state.get("ai_used", [])),
+                                    "ai_usage": ai_usage_for_record(),
+                                }
+                                record_size = len(json.dumps(scan_record, default=str).encode("utf-8"))
+                                if record_size > MAX_FIRESTORE_DOC_BYTES:
+                                    st.error(f"This report is too large to store ({record_size / 1024:.0f} KB). Please shorten the clinical text.")
+                                else:
+                                    profile_record = {
+                                        "name_lower": c_key,
+                                        "name": participant_name.strip(),
+                                        **{f"price_{tier}": fmt_price(prices[tier]) for tier in TIERS},
+                                        "updated_at": firestore.SERVER_TIMESTAMP,
+                                    }
+                                    if new_email:
+                                        profile_record["email"] = new_email
+                                    profile_record.update(NO_PIN_FIELDS)
+                                    is_new_record = record_id is None
+                                    target_id = record_id or new_patient_id()
+                                    if is_new_record:
+                                        profile_record["created_at"] = firestore.SERVER_TIMESTAMP
+
+                                    profile_ref = db.collection(REPORTS).document(target_id)
+                                    scan_ref = profile_ref.collection("scans").document(scan_id)
+                                    old_files = []
+                                    try:
+                                        prior = scan_ref.get()
+                                        old_files = [f for f in ((prior.to_dict() or {}).get("shared_files") or []) if f.get("object")] if prior.exists else []
+                                    except Exception:
+                                        log.exception("Could not read the existing scan's shared files")
+                                    if old_files and not FILE_SHARING_ON:
+                                        raise StorageError("This date already has shared reports, and file storage is switched off, so they cannot be replaced. Switch storage back on first.")
+                                    uploaded = []
+                                    try:
+                                        for t in shared_tests:
+                                            data = t["pdf_bytes"]
+                                            name = shared_file_upload(data)
+                                            uploaded.append({"file_id": name[:-4], "object": name, "label": t["type"], "size": len(data), "sha256": hashlib.sha256(data).hexdigest(),
+                                                             "shared_by": approver.strip(), "original_name": t.get("pdf_filename") or ""})
+                                        scan_record["shared_files"] = uploaded + carried_files
+                                        profile_ref.set(profile_record, merge=True)
+                                        scan_ref.set(scan_record)
+                                    except Exception:
+                                        for f in uploaded:                       # nothing is left behind if the publish did not complete
+                                            try:
+                                                shared_file_delete(f["object"])
+                                            except Exception:
+                                                log.exception("Could not remove a stored file after a failed publish")
+                                        raise
+                                    clear_participant_caches()
+                                    remember_participant(who_key, target_id)
+                                    notify_results_ready(target_id)
+                                    kept = {f["object"] for f in uploaded + carried_files}
+                                    replaced = 0
+                                    for f in old_files:                          # publishing again for the same date replaces the earlier files
+                                        if f["object"] not in kept:
+                                            try:
+                                                shared_file_delete(f["object"])
+                                                replaced += 1
+                                            except Exception:
+                                                log.exception("Could not remove a replaced file")
+                                    if uploaded or replaced:
+                                        audit("report_files_shared", target_id, scan_date=scan_id, shared=len(uploaded), replaced=replaced)
+                                    audit("scan_published", target_id, scan_date=scan_id, approved_by=approver.strip(), new_record=is_new_record)
+                                    log.info("Published scan %s (new record: %s)", scan_id, is_new_record)
+                                    st.success(f"✨ Scan for {assessment_date} published & synced to cloud historical records!"
+                                               + (" A new participant record was created." if is_new_record else ""))
+                                    if st.session_state.get("draft_id") and draft_discard():
+                                        st.session_state.pop("draft_id", None)
+                                        st.caption("The shared draft is closed and its copies of the reports deleted, now the report is published.")
+                            except StorageError as e:
+                                log.exception("Publishing stopped by file storage")
+                                st.error(f"Nothing was published. The device reports could not be stored: {e}.")
                             except Exception:
-                                log.exception("Could not remove a stored file after a failed publish")
-                        raise
-                    clear_participant_caches()
-                    remember_participant(who_key, target_id)
-                    notify_results_ready(target_id)
-                    kept = {f["object"] for f in uploaded + carried_files}
-                    replaced = 0
-                    for f in old_files:                          # publishing again for the same date replaces the earlier files
-                        if f["object"] not in kept:
-                            try:
-                                shared_file_delete(f["object"])
-                                replaced += 1
-                            except Exception:
-                                log.exception("Could not remove a replaced file")
-                    if uploaded or replaced:
-                        audit("report_files_shared", target_id, scan_date=scan_id, shared=len(uploaded), replaced=replaced)
-                    audit("scan_published", target_id, scan_date=scan_id, approved_by=approver.strip(), new_record=is_new_record)
-                    log.info("Published scan %s (new record: %s)", scan_id, is_new_record)
-                    st.success(f"✨ Scan for {assessment_date} published & synced to cloud historical records!"
-                               + (" A new participant record was created." if is_new_record else ""))
-                    if st.session_state.get("draft_id") and draft_discard():
-                        st.session_state.pop("draft_id", None)
-                        st.caption("The shared draft is closed and its copies of the reports deleted, now the report is published.")
-            except StorageError as e:
-                log.exception("Publishing stopped by file storage")
-                st.error(f"Nothing was published. The device reports could not be stored: {e}.")
-            except Exception:
-                fail("Publishing failed. Nothing was lost locally; please try again.", "Publish to Firestore failed")
+                                fail("Publishing failed. Nothing was lost locally; please try again.", "Publish to Firestore failed")
+
 
     if db:
         periodic_retention_check()  # delete records past their keeping period (at most once a day)
-
-    # --- BESPOKE PLAN REQUESTS ---
-    render_plan_requests(approver)
-
-    # --- DATA RIGHTS: EXPORT / DELETE ---
-    st.divider()
-    with st.expander("🛡️ Data rights: export or delete a participant's records"):
-        st.caption("Use this to answer a participant's data access or erasure request. Every export and deletion is written to the audit log.")
-        st.caption(retention_summary())
-        dr_name = st.text_input("Participant full name (exactly as recorded)", key="dr_name", max_chars=120)
-        dr_name_key = patient_key(dr_name)
-        dr_key, dr_decided = None, False
-        if dr_name_key and db:
-            try:
-                dr_key, dr_decided = choose_participant(dr_name_key, f"dr_who::{dr_name_key}", allow_new=False,
-                                                        label="More than one participant has this name. Which one is this request about?")
-            except Exception:
-                fail("Couldn't look up that name.", "Participant lookup failed")
-            if dr_decided and not dr_key:
-                st.caption("No participant with that name is on record.")
-        if dr_key and db:
-            if st.button("📦 Prepare export", key="dr_export_btn"):
-                try:
-                    st.session_state["dr_export"] = {"key": dr_key, "json": export_participant(dr_key)}
-                    audit("data_export", dr_key)
-                except LookupError:
-                    st.warning("No record found for that name.")
-                except Exception:
-                    fail("The export failed. Please try again.", "Data export failed")
-            export = st.session_state.get("dr_export")
-            if export and export["key"] == dr_key:
-                st.download_button(
-                    "📥 Download export (JSON)",
-                    data=export["json"],
-                    file_name="participant_export.json",
-                    mime="application/json",
-                    key="dr_download",
-                )
-
-            st.markdown("**Stop sharing this participant's device reports** (their results stay; the stored PDF files are deleted. Use this if a report was shared by mistake.)")
-            confirm_files = st.text_input("Type the participant's full name again to confirm", key="dr_confirm_files", max_chars=120)
-            if st.button("🗂️ Remove all shared device reports", key="dr_files_btn"):
-                if patient_key(confirm_files) != dr_name_key:
-                    st.warning("The name you typed doesn't match.")
-                else:
-                    try:
-                        n_removed = remove_shared_files(dr_key)
-                        audit("report_files_removed", dr_key, files_removed=n_removed)
-                        clear_participant_caches()
-                        st.success(f"Removed {n_removed} shared report file(s)." if n_removed else "This participant has no shared report files.")
-                    except StorageError as e:
-                        st.error(f"Nothing further was removed. {e}.")
-                    except Exception:
-                        fail("Removing the files failed. Please try again.", "Removing shared files failed")
-
-            st.markdown("**Delete this participant's profile and scans** (cannot be undone; payment records are kept for accounting)")
-            confirm_text = st.text_input("Type the participant's full name again to confirm", key="dr_confirm", max_chars=120)
-            if st.button("🗑️ Permanently delete these records", key="dr_delete_btn"):
-                if patient_key(confirm_text) != dr_name_key:
-                    st.warning("The name you typed doesn't match.")
-                else:
-                    try:
-                        deleted_scans = delete_participant(dr_key)
-                        audit("participant_deleted", dr_key, scans_deleted=deleted_scans)
-                        clear_participant_caches()
-                        st.session_state.pop("dr_export", None)
-                        st.success(f"Deleted the profile and {deleted_scans} scan(s).")
-                    except StorageError as e:
-                        st.error(f"Nothing was deleted. {e}.")
-                    except Exception:
-                        fail("The deletion failed. Please try again.", "Participant deletion failed")
 
 # ==========================================
 # VIEW 2: SECURE PATIENT MOBILE PORTAL
