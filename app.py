@@ -1925,7 +1925,7 @@ def _render_portal_record_form(record_id, key: str, name: str, current: dict, wh
         with c1:
             email_in = st.text_input("Email (they sign in with this)", value=current.get("email") or "", max_chars=254)
         with c2:
-            mobile_in = st.text_input("Mobile", value=current.get("mobile") or "", max_chars=20, placeholder="07…")
+            mobile_in = st.text_input("Mobile (for text reminders)", value=current.get("mobile") or "", max_chars=20, placeholder="07…")
         care_ok = st.checkbox(CARE_CONSENT_LABEL, value=bool(current.get("care_messages_ok")))
         marketing_ok = st.checkbox(MARKETING_CONSENT_LABEL, value=bool(current.get("marketing_ok")))
         link_in = st.text_input("VALD exercise programme link", value=current.get("exercise_link") or "",
@@ -4684,7 +4684,7 @@ if app_mode == "Clinician Dashboard" and clinician_gate():
                                                     help="Used to choose reference data. Please enter the age, not a date of birth.")
 
                     with col2:
-                        assessment_date = st.date_input("Assessment Date", value=datetime.date.today(), key="p_date")
+                        assessment_date = st.date_input("Assessment Date", key="p_date")   # today by default; no explicit value, so clearing the screen never warns
                         patient_email = st.text_input(
                             "Participant email (for signing in)", placeholder="name@example.com", key="p_email", max_chars=254,
                             help="The participant signs in to their portal with a code sent to this email. Required for new participants. "
